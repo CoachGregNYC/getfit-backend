@@ -100,6 +100,12 @@ body.authed #sidebar{display:flex}
 .st.done{color:#4ADE80}.st.miss{color:#F87171}
 .chips{display:flex;gap:6px}.chip{width:34px;height:34px;border-radius:50%;border:1px solid var(--ice);background:#fff;color:var(--navy);cursor:pointer;font-size:12px}
 .chip.on{background:var(--steel);color:#fff;border-color:var(--steel)}
+#crop{position:fixed;inset:0;background:rgba(27,42,74,.6);display:none;align-items:center;justify-content:center;padding:16px;z-index:300}
+#crop .box{background:#fff;border-radius:16px;padding:18px;width:min(92vw,380px);box-sizing:border-box;box-shadow:0 20px 60px rgba(0,0,0,.3)}
+#crop canvas{display:block;width:100%;aspect-ratio:1/1;border-radius:14px;background:#e5e9f2;cursor:grab;touch-action:none}
+#crop canvas.drag{cursor:grabbing}
+#crop input[type=range]{width:100%;margin:12px 0 6px}
+#crop .row{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
 #modal{position:fixed;inset:0;background:rgba(27,42,74,.5);display:none;align-items:center;justify-content:center;padding:16px;z-index:200}
 #modal .card{max-width:560px;width:100%;max-height:85vh;overflow:auto}
 pre{white-space:pre-wrap;background:var(--surf);border-radius:8px;padding:10px;font-size:13px}
@@ -239,7 +245,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.3.0</div>
+    <div>v5.3.2</div>
   </div>
 </aside>
 <div class="main">
@@ -781,7 +787,7 @@ function renderTiles(){
     const rec=r&&r.recovery!=null?`<span class="dot" style="background:${r.recovery>=67?"#16A34A":r.recovery>=34?"#F59E0B":"#DC2626"}"></span>WHOOP ${Math.round(r.recovery)}%`:"";
     const quiet=!x.lastSeenAt||now-Date.parse(x.lastSeenAt)>7*864e5;
     return `<div class="tile${me?" me":""}" onclick='openAthlete("${x.sub}")' title="${esc(x.name)}">
-      <div class="face" style="background:${col}${x.photoUrl?`;background-image:url('${x.photoUrl}')`:""}">${x.photoUrl?"":esc(_initials(x.name))}${w?`<span class="wait">${w} waiting</span>`:""}</div>
+      <div class="face" style="background-color:${col}${x.photoUrl?`;background-image:url('${x.photoUrl}')`:""}">${x.photoUrl?"":esc(_initials(x.name))}${w?`<span class="wait">${w} waiting</span>`:""}</div>
       <div class="nm">${esc(x.name||x.username||"")}${me?' <span class="muted" style="font-weight:400">(you)</span>':""}</div>
       <div class="pl" title="${esc(plan)}">${esc(plan)}</div>
       ${(x.tags||[]).length?`<div class="pl" style="margin-top:2px">${(x.tags||[]).map(t=>`<span class="badge" style="background:var(--steel);font-size:10px">${esc(t)}</span>`).join(" ")}</div>`:""}
@@ -958,21 +964,54 @@ function integrationsRow(sub){   // v5.3: Strava / WHOOP pills (athleteApi v61)
 function photoRow(sub){   // v5.2: athlete photo, coach can upload one
   const a=ALLATH.find(x=>x.sub===sub)||{};
   const img=a.photoUrl?`<img src="${a.photoUrl}" style="width:56px;height:56px;border-radius:12px;object-fit:cover;vertical-align:middle;margin-right:10px">`:`<span class="muted" style="margin-right:10px">none yet</span>`;
-  return `${img}<button class="ghost" style="padding:2px 8px" onclick="document.getElementById('photoPick').click()">${a.photoUrl?"Replace":"Upload"} photo</button>
+  return `${img}<button class="ghost" style="padding:2px 8px" onclick="document.getElementById('photoPick').click()">${a.photoUrl?"Replace":"Upload"} photo</button>${a.photoUrl?` <button class="ghost" style="padding:2px 8px" onclick='recenterPhoto("${sub}")'>Recenter</button>`:""}
     <input type="file" id="photoPick" accept="image/*" style="display:none" onchange='uploadAthletePhoto("${sub}",this)'><span id="photoMsg" class="muted" style="margin-left:8px;font-size:12px"></span>`;
 }
+/* ---- v5.3.1: crop/recenter before upload. Saves a 512x512 square so every tile/avatar shows the same framing ---- */
+const CROP={bmp:null,sub:null,zoom:1,ox:0,oy:0,drag:null,base:1};
 async function uploadAthletePhoto(sub,input){
-  const f=input.files&&input.files[0]; if(!f)return; const msg=document.getElementById("photoMsg"); msg.textContent="Resizing…";
-  const bmp=await createImageBitmap(f); const m=Math.max(bmp.width,bmp.height); const sc=Math.min(512/m,1);
-  const c=document.createElement("canvas"); c.width=Math.round(bmp.width*sc); c.height=Math.round(bmp.height*sc);
-  c.getContext("2d").drawImage(bmp,0,0,c.width,c.height);
-  const blob=await new Promise(r=>c.toBlob(r,"image/jpeg",0.85));
-  msg.textContent="Uploading…";
+  const f=input.files&&input.files[0]; if(!f)return; input.value="";
+  const msg=document.getElementById("photoMsg"); msg.textContent="Opening…";
+  try{ cropOpen(sub,await createImageBitmap(f)); msg.textContent=""; }
+  catch(e){ msg.textContent="Couldn't read that image"; }
+}
+async function recenterPhoto(sub){
+  const a=ALLATH.find(x=>x.sub===sub)||{}; const msg=document.getElementById("photoMsg"); if(!a.photoUrl)return;
+  msg.textContent="Loading current photo…";
+  try{ const r=await fetch(a.photoUrl,{mode:"cors"}); if(!r.ok)throw 0; cropOpen(sub,await createImageBitmap(await r.blob())); msg.textContent=""; }
+  catch(e){ msg.textContent="Can't reopen the saved copy — pick the original file again with Replace photo."; }
+}
+function cropOpen(sub,bmp){
+  CROP.bmp=bmp; CROP.sub=sub; CROP.zoom=1; CROP.ox=0; CROP.oy=0;
+  CROP.base=320/Math.min(bmp.width,bmp.height);          // zoom 1 = shortest side fills the square (centered)
+  cropBind(); document.getElementById("cropZoom").value=1;
+  document.getElementById("crop").style.display="flex"; cropDraw();
+}
+function cropGeom(){ const sc=CROP.base*CROP.zoom, w=CROP.bmp.width*sc, h=CROP.bmp.height*sc;
+  const mx=Math.max(0,(w-320)/2), my=Math.max(0,(h-320)/2);
+  CROP.ox=Math.max(-mx,Math.min(mx,CROP.ox)); CROP.oy=Math.max(-my,Math.min(my,CROP.oy));
+  return {sc,w,h,x:(320-w)/2+CROP.ox,y:(320-h)/2+CROP.oy}; }
+function cropDraw(){ const cv=document.getElementById("cropCv"), g=cv.getContext("2d"), q=cropGeom();
+  g.fillStyle="#e5e9f2"; g.fillRect(0,0,320,320); g.drawImage(CROP.bmp,q.x,q.y,q.w,q.h); }
+function cropCancel(){ document.getElementById("crop").style.display="none"; CROP.bmp=null; }
+async function cropSave(){
+  const q=cropGeom(), k=512/320, c=document.createElement("canvas"); c.width=512; c.height=512;
+  c.getContext("2d").drawImage(CROP.bmp,q.x*k,q.y*k,q.w*k,q.h*k);
+  const blob=await new Promise(r=>c.toBlob(r,"image/jpeg",0.88)); const sub=CROP.sub; cropCancel();
+  const msg=document.getElementById("photoMsg"); msg.textContent="Uploading…";
   const p=await api("/coach/athletes/photo",{method:"POST",body:JSON.stringify({athleteSub:sub,contentType:"image/jpeg"})});
   if(p.error){msg.textContent="Couldn't get upload link: "+p.error;return}
   const put=await fetch(p.uploadUrl,{method:"PUT",headers:{"Content-Type":"image/jpeg"},body:blob});
   if(!put.ok){msg.textContent="Upload failed ("+put.status+")";return}
   msg.textContent="Saved"; await loadAllAthletes(); renderMiniProfile(); renderTiles();
+}
+function cropBind(){ if(CROP.bound)return; CROP.bound=true; const cv=document.getElementById("cropCv");
+  const pt=e=>{const r=cv.getBoundingClientRect(); return {x:(e.clientX-r.left)*320/r.width,y:(e.clientY-r.top)*320/r.height}};
+  cv.addEventListener("pointerdown",e=>{ if(!CROP.bmp)return; cv.setPointerCapture(e.pointerId); const p=pt(e); CROP.drag={x:p.x-CROP.ox,y:p.y-CROP.oy}; cv.classList.add("drag"); });
+  cv.addEventListener("pointermove",e=>{ if(!CROP.drag)return; const p=pt(e); CROP.ox=p.x-CROP.drag.x; CROP.oy=p.y-CROP.drag.y; cropDraw(); });
+  const up=()=>{CROP.drag=null; cv.classList.remove("drag")}; cv.addEventListener("pointerup",up); cv.addEventListener("pointercancel",up);
+  document.getElementById("cropZoom").addEventListener("input",e=>{ CROP.zoom=parseFloat(e.target.value); cropDraw(); });
+  document.getElementById("crop").addEventListener("click",e=>{ if(e.target.id==="crop")cropCancel(); });
 }
 function appRow(sub){   // v5.1.1: which build the athlete is actually running
   const a=ALLATH.find(x=>x.sub===sub)||{};
@@ -1518,6 +1557,12 @@ window.addEventListener("popstate",()=>{
   if(FEEDMODE&&location.hash!=="#/feed")exitFeedMode();
 });
 </script>
+<div id="crop"><div class="box">
+  <div style="font-weight:700;margin-bottom:10px">Position photo <span class="muted" style="font-weight:400;font-size:12px">· drag to move · slide to zoom</span></div>
+  <canvas id="cropCv" width="320" height="320"></canvas>
+  <input type="range" id="cropZoom" min="1" max="3" step="0.01" value="1">
+  <div class="row"><button class="ghost" onclick="cropCancel()">Cancel</button><button onclick="cropSave()">Save photo</button></div>
+</div></div>
 <script>
 /* ---- v4.0 sidebar navigator ---- */
 const GROUPS={ath:true,pl:false,adm:false};
