@@ -246,7 +246,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.4.0</div>
+    <div>v5.4.1</div>
   </div>
 </aside>
 <div class="main">
@@ -545,6 +545,21 @@ async function renamePlan(pid,cur){
   if(d.ok){await loadPlans();renderLib();alert(`Renamed. ${d.itemsUpdated} calendar/assignment items updated.`)}
   else alert(d.error||"rename failed");
 }
+/* ---- v5.4.1: delete program (athleteApi v64.1) — blocked while anyone is actively enrolled ---- */
+async function deletePlan(pid){
+  const p=plans.find(x=>x.planId===pid)||{title:pid}; const u=USAGE[pid]||{};
+  if(!confirm(`Delete "${p.title}"?\n\nThis removes the program and all its sessions from the library and the store. Athletes who finished it keep their history. This cannot be undone.`))return;
+  let d=await api("/coach/plans/delete",{method:"POST",body:JSON.stringify({planId:pid})});
+  if(d.error&&d.active&&d.active.length){
+    const names=d.active.join(", ");
+    if(!confirm(`${d.active.length} athlete${d.active.length>1?"s are":" is"} still on "${p.title}": ${names}.\n\nEnd their enrollments too and delete anyway? Their future sessions stop; past logs are kept.`))return;
+    d=await api("/coach/plans/delete",{method:"POST",body:JSON.stringify({planId:pid,force:true})});
+  }
+  if(d.error){alert(d.error);return}
+  alert(`Deleted "${d.title}". ${d.rowsDeleted} rows removed${d.enrollmentsEnded?`, ${d.enrollmentsEnded} enrollment(s) ended`:""}${d.historyKept?`, ${d.historyKept} past enrollment(s) kept as history`:""}.`);
+  if(SELPLAN===pid){ SELPLAN=null; const h=document.getElementById("planHero"); if(h)h.remove(); const g=document.getElementById("planGrid"); if(g)g.innerHTML=""; }
+  await loadPlans(); renderLib(); if(typeof renderSidePlans==="function")renderSidePlans();
+}
 async function togglePub(pid,pub){
   const d=await api("/coach/plans/publish",{method:"POST",body:JSON.stringify({planId:pid,publish:pub==="true"||pub===true})});
   if(d.ok){await loadPlans();renderLib()}else alert(d.error||"failed");
@@ -572,7 +587,7 @@ function renderLib(){
   });
   libBody.innerHTML=sorted.map(p=>{
     const u=USAGE[p.planId]||{};
-    return `<tr><td>${esc(p.title)} <button class="ghost" style="padding:2px 6px" title="Rename" onclick='renamePlan("${p.planId}","${esc(p.title)}")'>✏️</button></td>
+    return `<tr><td>${esc(p.title)} <button class="ghost" style="padding:2px 6px" title="Rename" onclick='renamePlan("${p.planId}","${esc(p.title)}")'>✏️</button> <button class="ghost" style="padding:2px 6px" title="Delete program" onclick='deletePlan("${p.planId}")'>🗑️</button></td>
     <td>${p.durationWeeks}</td>
     <td>${p.category}</td><td>${p.isFloatingSchedule?"float":"fixed"}</td>
     <td>${u.assigned?`<b>${u.assigned}</b>`:'<span class="muted">0</span>'}</td>
@@ -1779,7 +1794,8 @@ function selPlan(pid){
   hero.innerHTML=`<div class="planhero"><div><h2>${esc(p.title)} <button class="heroedit" title="Rename" onclick='heroRename("${pid}")'>✏️</button></h2>
     <div class="pm">${p.durationWeeks} weeks · ${esc(p.category)} · ${p.isFloatingSchedule?"floating":"fixed"} schedule${price?" · "+price:""}</div></div>
     <div class="row"><span class="pill">${u.assigned||0} assigned</span>
-    <span class="pill pillbtn" onclick='heroPub("${pid}",${p.isPublished?"false":"true"})'>${p.isPublished?"Live ✓":"Draft — publish?"}</span></div></div>`;
+    <span class="pill pillbtn" onclick='heroPub("${pid}",${p.isPublished?"false":"true"})'>${p.isPublished?"Live ✓":"Draft — publish?"}</span>
+    <span class="pill pillbtn" style="background:#FEE2E2;color:#991B1B" title="Delete this program" onclick='deletePlan("${pid}")'>🗑️ Delete</span></div></div>`;
   const _pe=document.getElementById("planEdit"); if(_pe)_pe.style.display="none";
   let gz=document.getElementById("planGrid");
   if(!gz){gz=document.createElement("div");gz.id="planGrid";hero.after(gz);}
