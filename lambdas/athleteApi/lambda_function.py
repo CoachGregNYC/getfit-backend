@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.1 = POST /coach/plans/delete (409 while actively enrolled unless force; removes PLAN# META+SESSION rows).
+"""GET FIT API v64.2 = GET /me/races (coach RACE# rows + active enrollment races; future only; daysUntil).
+GET FIT API v64.1 = POST /coach/plans/delete (409 while actively enrolled unless force; removes PLAN# META+SESSION rows).
 GET FIT API v64.0 = birthdays (PROFILE.birthDate; age + nextBirthdayDays in /me/profile and roster; POST /coach/athletes/birthday).
 GET FIT API v60.4 = next week delivered on Sunday (Mon-Sat see through this Sunday; Sunday sees through next Sunday).
 GET FIT API v60.3 = profile photos (presign kind=profile, photoKey on PROFILE, photoUrl in roster) + GET /me/profile + POST /coach/athletes/photo.
@@ -1260,6 +1261,24 @@ def lambda_handler(event, context):
             b = _body(event)
             nsk = _move(sub, b["sessionSK"], b["newDate"])
             return _resp(404, {"error": "not found"}) if not nsk else _resp(200, {"ok": True, "newSessionSK": nsk})
+        if rk == "GET /me/races":   # v64.2 — what the app counts down to
+            today = _today().isoformat()
+            out = {}
+            r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("RACE#"))
+            for it in r.get("Items", []):
+                d = str(it.get("raceDate") or it["SK"][5:])[:10]
+                if d >= today: out[d] = {"raceDate": d, "raceName": (it.get("raceName") or "Race").strip(), "source": "coach"}
+            r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("ENROLLMENT#"))
+            for e in r.get("Items", []):
+                d = str(e.get("raceDate") or "")[:10]
+                if d and d >= today and e.get("status") == "active" and d not in out:
+                    out[d] = {"raceDate": d, "raceName": (e.get("raceName") or e.get("planTitle") or "Race").strip(),
+                              "source": "plan", "planTitle": e.get("planTitle", "")}
+            t0 = _today()
+            races = sorted(out.values(), key=lambda x: x["raceDate"])
+            for x in races:
+                x["daysUntil"] = (datetime.date.fromisoformat(x["raceDate"]) - t0).days
+            return _resp(200, {"races": races, "next": races[0] if races else None})
         if rk == "GET /me/profile":   # v60.3
             prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
             out = {k: prof.get(k, "") for k in ("firstName", "lastName", "nickname", "email", "username", "name")}
