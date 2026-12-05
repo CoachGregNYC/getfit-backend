@@ -246,7 +246,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.4.1</div>
+    <div>v5.4.2</div>
   </div>
 </aside>
 <div class="main">
@@ -411,12 +411,13 @@ body.feed-mode .abar{display:flex}
     <div class="card">
       <div class="toolbar">
         <h3>All Athletes <span class="muted" style="font-size:13px;font-weight:400">(admin — includes solo signups)</span></h3>
+        <label class="muted" style="font-size:12px;margin-left:12px"><input type="checkbox" id="showTest" onchange="loadAllAthletes()"> show Test Accounts</label>
         <button class="ghost" onclick="loadAllAthletes()">Refresh</button>
       </div>
       <div id="allStats" class="row" style="gap:8px;margin:4px 0 10px;flex-wrap:wrap"></div>
       <div style="overflow-x:auto"><table><thead><tr>
         <th>Name</th><th>Username</th><th>Email</th><th>Signed up</th><th>Type</th>
-        <th>Last seen</th><th>Build</th><th>Device</th>
+        <th>Last seen</th><th>Build</th><th>Device</th><th>Strava</th>
         <th>Active plans</th><th>Logged</th><th>Missed</th><th></th>
       </tr></thead><tbody id="allBody"></tbody></table></div>
       <div id="allmsg" class="muted"></div>
@@ -764,19 +765,26 @@ replyText&&replyText.addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&e
 setInterval(()=>{ if(document.visibilityState==="visible") loadInbox(); }, 60000);
 
 /* ---- v5.0 Athletes home: one tile per person ---- */
-let ALLATH=[], ATHFILTER="all";
+let ALLATH=[], ATHFILTERS=new Set(["active30"]);   // v5.4.2: multi-select (AND); default = active in the last 30 days
 const _tileColors=["#3E5C8A","#5B7FA8","#2F4A78","#6B8CB8","#4A6FA5","#35507F","#7A9AC4"];
 function _initials(n){return (n||"?").split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"?";}
 function _agoShort(iso){if(!iso)return "—";const ms=Date.now()-Date.parse(iso);if(isNaN(ms))return "—";const h=Math.floor(ms/36e5),d=Math.floor(ms/864e5);return h<1?"now":h<24?h+"h":d+"d";}
-const BASE_GROUPS=["IG Promo"];   // v5.1: groups you can put athletes in; new ones are created from an athlete's page
+const BASE_GROUPS=["IG Promo","Test Accounts"];   // v5.4.2: "Test Accounts" are hidden everywhere unless that chip is on
+const TEST_TAG="Test Accounts"; const isTest=x=>(x.tags||[]).includes(TEST_TAG);   // v5.1: groups you can put athletes in; new ones are created from an athlete's page
 function allGroups(){ const set=new Set(BASE_GROUPS); ALLATH.forEach(x=>(x.tags||[]).forEach(t=>set.add(t))); return [...set]; }
-function setAthFilter(f){ATHFILTER=f;renderFilters();renderTiles();}
+function setAthFilter(f){
+  if(f==="all"){ ATHFILTERS.clear(); }
+  else if(ATHFILTERS.has(f)){ ATHFILTERS.delete(f); }
+  else { ATHFILTERS.add(f); if(f==="archived") ATHFILTERS.delete("active30"); }
+  renderFilters(); renderTiles();
+}
+const FON=k=>k==="all"?ATHFILTERS.size===0:ATHFILTERS.has(k);
 function renderFilters(){
   const el=document.getElementById("athFilters"); if(!el)return;
   const archivedN=ALLATH.filter(x=>x.archived).length;
-  const chips=[["all","All"],["wait","Waiting on me"]].concat(allGroups().map(g=>["tag:"+g,g])).concat([["quiet","Quiet 7+ days"],["bday","Birthdays"+(ALLATH.filter(x=>!x.archived&&x.nextBirthdayDays!=null&&x.nextBirthdayDays<=30).length?" · "+ALLATH.filter(x=>!x.archived&&x.nextBirthdayDays!=null&&x.nextBirthdayDays<=30).length:"")],["whoop","Sharing WHOOP"],["archived","Archived"+(archivedN?" · "+archivedN:"")]]);
-  el.innerHTML=chips.map(([k,l])=>`<button class="fchip${ATHFILTER===k?" on":""}" onclick='setAthFilter("${k}")'>${esc(l)}</button>`).join("")+
-    `<span class="muted" style="font-size:12px;margin-left:auto">Sorted: waiting on you first, then most recently seen</span>`;
+  const chips=[["all","Everyone"],["active30","Active 30d"],["wait","Waiting on me"]].concat(allGroups().map(g=>["tag:"+g,g])).concat([["quiet","Quiet 7+ days"],["bday","Birthdays"+(ALLATH.filter(x=>!x.archived&&x.nextBirthdayDays!=null&&x.nextBirthdayDays<=30).length?" · "+ALLATH.filter(x=>!x.archived&&x.nextBirthdayDays!=null&&x.nextBirthdayDays<=30).length:"")],["whoop","Sharing WHOOP"],["archived","Archived"+(archivedN?" · "+archivedN:"")]]);
+  el.innerHTML=chips.map(([k,l])=>`<button class="fchip${FON(k)?" on":""}" onclick='setAthFilter("${k}")'>${esc(l)}</button>`).join("")+
+    `<span class="muted" style="font-size:12px;margin-left:auto">${ATHFILTERS.size>1?"Chips combine (AND) · ":""}Sorted: waiting on you first, then most recently seen</span>`;
 }
 function showAthletes(){
   if(AMODE){ AMODE=null; document.body.classList.remove("athlete-mode"); _focusCards(false); }   // v5.0.2: sidebar Athletes also leaves athlete mode
@@ -787,16 +795,21 @@ function renderTiles(){
   const waiting={}; INBOX.forEach(c=>{waiting[c.athleteSub]=(waiting[c.athleteSub]||0)+1;});
   const now=Date.now();
   renderFilters();
-  let list=ATHFILTER==="archived"?ALLATH.filter(x=>x.archived||x.enabled===false):ALLATH.filter(x=>!x.archived&&x.enabled!==false);
+  const F=ATHFILTERS;
+  let list=F.has("archived")?ALLATH.filter(x=>x.archived||x.enabled===false):ALLATH.filter(x=>!x.archived&&x.enabled!==false);
+  if(!F.has("tag:"+TEST_TAG)&&!F.has("archived")&&!q) list=list.filter(x=>!isTest(x));   // test accounts stay out of sight unless asked for (search still finds them)
   if(q) list=list.filter(x=>(x.name||"").toLowerCase().includes(q)||(x.username||"").toLowerCase().includes(q));
-  if(ATHFILTER.startsWith("tag:")) list=list.filter(x=>(x.tags||[]).includes(ATHFILTER.slice(4)));
-  if(ATHFILTER==="wait") list=list.filter(x=>waiting[x.sub]);
-  if(ATHFILTER==="quiet") list=list.filter(x=>!x.lastSeenAt||now-Date.parse(x.lastSeenAt)>7*864e5);
-  if(ATHFILTER==="whoop") list=list.filter(x=>WHOOPSUM[x.sub]);
-  if(ATHFILTER==="bday") list=list.filter(x=>x.nextBirthdayDays!=null);   // v5.4: everyone with a birthday on file, soonest first
-  if(ATHFILTER==="bday") list.sort((p,q2)=>p.nextBirthdayDays-q2.nextBirthdayDays); else
+  for(const f of F){
+    if(f.startsWith("tag:")) list=list.filter(x=>(x.tags||[]).includes(f.slice(4)));
+    if(f==="active30") list=list.filter(x=>x.lastSeenAt&&now-Date.parse(x.lastSeenAt)<=30*864e5);
+    if(f==="wait") list=list.filter(x=>waiting[x.sub]);
+    if(f==="quiet") list=list.filter(x=>!x.lastSeenAt||now-Date.parse(x.lastSeenAt)>7*864e5);
+    if(f==="whoop") list=list.filter(x=>WHOOPSUM[x.sub]);
+    if(f==="bday") list=list.filter(x=>x.nextBirthdayDays!=null);
+  }
+  if(F.has("bday")) list.sort((p,q2)=>p.nextBirthdayDays-q2.nextBirthdayDays); else
   list.sort((p,q2)=>(waiting[q2.sub]||0)-(waiting[p.sub]||0)||(q2.lastSeenAt||"").localeCompare(p.lastSeenAt||""));
-  document.getElementById("athCount").textContent="· "+ALLATH.filter(x=>!x.archived&&x.enabled!==false).length;
+  document.getElementById("athCount").textContent="· "+ALLATH.filter(x=>!x.archived&&x.enabled!==false&&!isTest(x)).length;
   document.getElementById("athMsg").textContent=list.length?"":"Nobody matches.";
   grid.innerHTML=list.map((x,i)=>{
     const w=waiting[x.sub]||0, r=WHOOPSUM[x.sub], me=x.sub===MYSUB;
@@ -807,7 +820,7 @@ function renderTiles(){
     return `<div class="tile${me?" me":""}" onclick='openAthlete("${x.sub}")' title="${esc(x.name)}">
       <div class="face" style="background-color:${col}${x.photoUrl?`;background-image:url('${x.photoUrl}')`:""}">${x.photoUrl?"":esc(_initials(x.name))}${w?`<span class="wait">${w} waiting</span>`:""}${_cake(x)}</div>
       <div class="nm">${esc(x.name||x.username||"")}${me?' <span class="muted" style="font-weight:400">(you)</span>':""}</div>
-      <div class="pl" title="${esc(plan)}">${ATHFILTER==="bday"?_bdayShort(x):esc(plan)}</div>
+      <div class="pl" title="${esc(plan)}">${ATHFILTERS.has("bday")?_bdayShort(x):esc(plan)}</div>
       ${(x.tags||[]).length?`<div class="pl" style="margin-top:2px">${(x.tags||[]).map(t=>`<span class="badge" style="background:var(--steel);font-size:10px">${esc(t)}</span>`).join(" ")}</div>`:""}
       <div class="st">${rec||`<span class="muted">${x.coached?"coached":"solo"}</span>`}<span style="margin-left:auto;${quiet?"color:#B45309;font-weight:700":""}">${_agoShort(x.lastSeenAt)}</span></div>
     </div>`;}).join("")+
@@ -847,8 +860,14 @@ async function loadAllAthletes(){
   allmsg.textContent="Loading…"; allBody.innerHTML="";
   const d=await api("/coach/athletes/all");
   if(d.error){allmsg.textContent=d.error;return}
-  const a=d.athletes||[];
-  ALLATH=a;   // v5.0 tiles
+  ALLATH=d.athletes||[];   // v5.0 tiles (full roster; the table below may hide test accounts)
+  const showTest=document.getElementById("showTest")&&document.getElementById("showTest").checked;
+  const a=showTest?ALLATH:ALLATH.filter(x=>!isTest(x));
+  // v5.4.2 possible duplicates: same normalized name, or same email local-part, across accounts
+  const DUP={}; { const byName={},byMail={};
+    ALLATH.forEach(x=>{ const n=(x.name||"").toLowerCase().replace(/[^a-z]/g,""); if(n.length>3)(byName[n]=byName[n]||[]).push(x);
+      const m=(x.email||"").toLowerCase().split("@")[0].replace(/\+.*$/,""); if(m.length>3)(byMail[m]=byMail[m]||[]).push(x); });
+    [...Object.values(byName),...Object.values(byMail)].filter(g=>g.length>1).forEach(g=>g.forEach(x=>{DUP[x.sub]=g.filter(y=>y.sub!==x.sub).map(y=>y.username||y.name);})); }
   allmsg.textContent=a.length?"":"No athletes yet.";
   await loadWhoopSummary();   // v4.2.0
   // v4.0.8 member intel: last-seen / build / device from athleteApi v58
@@ -878,16 +897,30 @@ async function loadAllAthletes(){
     const bcell=x.lastAppBuild?`<span class="bld${latest&&b<latest?" stale":""}" title="${esc(x.lastOSVersion||"")}">${esc(x.lastAppVersion||"")} (${esc(x.lastAppBuild)})</span>`:"—";
     const scell=x.lastSeenAt?`<span class="${seenCls(x.lastSeenAt)}" title="${esc(x.lastSeenAt)}${x.firstSeenAt?" · first "+esc(x.firstSeenAt.slice(0,10)):""}">${ago(x.lastSeenAt)}</span>`:`<span class="muted">—</span>`;
     return `<tr>
-    <td>${esc(x.name)}${x.sub===MYSUB?' <span class="muted">(you)</span>':''}${_rp(WHOOPSUM[x.sub])}</td>
+    <td>${esc(x.name)}${x.sub===MYSUB?' <span class="muted">(you)</span>':''}${_rp(WHOOPSUM[x.sub])}${DUP[x.sub]?` <span class="badge" style="background:#FEF3C7;color:#92400E;font-size:10px" title="Possible duplicate of: ${esc(DUP[x.sub].join(", "))}">⚠ dup?</span>`:""}${isTest(x)?' <span class="badge" style="background:#E5E7EB;color:#374151;font-size:10px">test</span>':""}</td>
     <td title="${esc(x.username)}">${x.username&&x.username.startsWith("apple_")?'<span class="muted"> Apple ID</span>':esc(x.username)}</td>
     <td>${x.email?`<a href="mailto:${esc(x.email)}">${esc(x.email)}</a>`:"—"}</td>
     <td>${esc((x.createdAt||"").slice(0,10))}</td>
     <td>${x.coached?"Coached":"<b>Solo</b>"}${x.selfSignup?" · self":""}${x.provider==="apple"?" ·  Apple":""}${x.enabled?"":" · disabled"}</td>
     <td>${scell}</td><td>${bcell}</td><td class="muted">${esc(x.lastDeviceModel||"")}</td>
+    <td>${_stravaHealthCell(x,now)}</td>
     <td>${(x.activePlans||[]).map(esc).join(", ")||"—"}</td>
     <td>${x.logged}</td><td>${x.missed?`<b style="color:#B3261E">${x.missed}</b>`:0}</td>
     <td>${x.sub===MYSUB?"":`<button class="ghost" onclick='adminView("${x.sub}","${esc(x.name)}")'>View</button>`}</td>
   </tr>`}).join("");
+}
+/* v5.4.2 Strava health cell (athleteApi v64.3 roster fields) */
+function _stravaHealthCell(x,now){
+  if(!x.stravaLinked) return '<span class="muted">—</span>';
+  const sec=now/1000, DAY=86400, rel=t=>{const d=Math.floor((sec-t)/DAY); return d<1?"today":d===1?"1d":d+"d";};
+  const m=x.stravaLastMatched, u=x.stravaLastUnmatched;
+  if(u&&u.at&&(!m||!m.at||u.at>m.at)&&sec-u.at<=14*DAY)
+    return `<span style="color:#B45309;font-weight:600" title="${esc(u.reason||"")}">⚠ unmatched ${rel(u.at)}</span>`;
+  if(m&&m.at&&sec-m.at<=14*DAY) return `<span style="color:#15803D;font-weight:600" title="${esc((m.date||"")+" "+(m.type||""))}">✓ matched ${rel(m.at)}</span>`;
+  const heard=Math.max(x.stravaLastEventAt||0,x.stravaLastReconcileAt||0,Date.parse(x.stravaConnectedAt||"")/1000||0);
+  if(heard&&sec-heard<=2*DAY) return '<span class="muted">listening</span>';
+  if(heard&&sec-heard<=14*DAY) return `<span class="muted">checked ${rel(heard)}</span>`;
+  return '<span style="color:#B45309">silent 14d+</span>';
 }
 function adminView(sub,name){
   if(![...athlete.options].some(o=>o.value===sub)){
