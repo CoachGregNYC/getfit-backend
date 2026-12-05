@@ -76,7 +76,10 @@ def _fresh_token(rec):
 def _cands(sub, date, stype, include_logged=False):
     q = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
                     Key("SK").begins_with(f"SCHED#{date}"))
-    out = [s for s in q.get("Items", []) if s.get("sessionType") == stype]
+    _items = q.get("Items", [])
+    out = [s for s in _items if s.get("sessionType") == stype]
+    if not out and stype == "run":  # stravafix-v1-runfamily: tempo and time-trial sessions are runs
+        out = [s for s in _items if s.get("sessionType") in ("tempo", "timeTrial")]
     unlogged = [s for s in out if s.get("logStatus") not in ("complete", "missed")]
     # v5.2: prefer unlogged, but a same-day session that is already logged is still
     # the right home for the activity (never slide to an adjacent day past it).

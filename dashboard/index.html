@@ -245,7 +245,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.3.2</div>
+    <div>v5.3.3</div>
   </div>
 </aside>
 <div class="main">
@@ -1576,8 +1576,10 @@ function toggleGroup(g,forceOpen){
 /* ---- v4.1.0 Admin: Members + Builds ---- */
 // Release ledger — one line per build. Keep newest first. status: dev | live | old | rej
 const RELEASES=[
-  {store:"1.3",build:"1.3 (22)",released:"2026-11-08",status:"rev",what:"Profile as tiles (Me/Integrations/Membership/Support), profile photo upload, duplicate-account guard, programming drops Monday, startup sync coalescing, benchmarks post once"},
-  {store:"1.2",build:"1.2 (21)",released:"2026-11-07",status:"live",what:"Workout comments (athlete ↔ coach threads, push tap opens session, unread badges); Monday-start calendar; APNs re-register on launch; sync replay fix; Face ID + notification prompts once; first-sign-up crash fix"},
+  {store:"1.4.1",build:"1.4.1 (24)",released:"2026-12-05",status:"rev",what:"Per-movement units (lb/kg per lift, m/km/yd/mi per session; global toggle removed); Wendler days log every set with working weights; tappable 1RM hint; no race toggle on strength plans; decimal weights save"},
+  {store:"1.4",build:"1.4 (23)",released:"2026-11-12",status:"live",what:"One row per set for lifts; marketplace sorted by shelf (Swim & Lift section); in-app update banner; clearer missing-benchmark hints; strength row layout fix on small screens"},
+  {store:"1.3",build:"1.3 (22)",released:"2026-11-08",status:"old",what:"Profile as tiles (Me/Integrations/Membership/Support), profile photo upload, duplicate-account guard, programming drops Monday, startup sync coalescing, benchmarks post once"},
+  {store:"1.2",build:"1.2 (21)",released:"2026-11-07",status:"old",what:"Workout comments (athlete ↔ coach threads, push tap opens session, unread badges); Monday-start calendar; APNs re-register on launch; sync replay fix; Face ID + notification prompts once; first-sign-up crash fix"},
   {store:"1.1",build:"1.1 (20)",released:"2026-09-21",status:"old",what:"WHOOP integration + coach sharing; share-to-install links; Strava matcher + disconnect fixes; app/device headers; plan rename; hardening"},
   {store:"1.0",build:"1.0 (19)",released:"2026-09-13",status:"old",what:"App Store launch (free). Terms + Privacy links, free-launch gating"},
   {store:"1.0",build:"1.0 (18)",released:"",status:"rej",what:"Rejected: pricing in screenshots, IAP not submitted, beta language, missing Terms"},
