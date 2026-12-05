@@ -22,6 +22,15 @@ def _scan_all(**kw):
         resp = TABLE.scan(ExclusiveStartKey=resp["LastEvaluatedKey"], **kw); items += resp.get("Items", [])
     return items
 
+def _by_strava_athlete(owner_id):
+    """v5.3: linked GET FIT accounts for one Strava athlete via GSI2 (stravaAthleteId) — no table scan."""
+    try:
+        r = TABLE.query(IndexName="GSI2", KeyConditionExpression=Key("stravaAthleteId").eq(int(owner_id)))
+        return [i for i in r.get("Items", []) if i.get("itemType") == "STRAVA"]
+    except Exception as e:
+        print(f"GSI2 query failed ({e}); falling back to scan")
+        return _scan_all(FilterExpression=Attr("itemType").eq("STRAVA") & Attr("stravaAthleteId").eq(int(owner_id)))
+
 from decimal import Decimal
 def _json_default(o):
     if isinstance(o, Decimal):
@@ -120,8 +129,7 @@ def _mark_seen(rec, activity_id):
     rec["seenActivityIds"] = ids
 
 def _handle_activity(owner_id, activity_id):
-    recs = _scan_all(FilterExpression=Attr("itemType").eq("STRAVA") &
-                     Attr("stravaAthleteId").eq(int(owner_id)))
+    recs = _by_strava_athlete(owner_id)   # v5.3 GSI2
     if not recs:
         print(f"no connected user for strava athlete {owner_id}"); return
     # need the activity date before we can pick an account; use the first rec's token
@@ -246,8 +254,7 @@ def lambda_handler(event, context):
             return _resp(200, {"ok": True})
         print(f"webhook event: owner={ev.get('owner_id')} {ev.get('object_type')}/{ev.get('aspect_type')} object={ev.get('object_id')} updates={ev.get('updates')}")
         try:
-            for rec in _scan_all(FilterExpression=Attr("itemType").eq("STRAVA") &
-                                 Attr("stravaAthleteId").eq(int(ev.get("owner_id") or 0))):
+            for rec in _by_strava_athlete(ev.get("owner_id") or 0):   # v5.3 GSI2
                 TABLE.update_item(Key={"PK": rec["PK"], "SK": "STRAVA"},
                     UpdateExpression="SET lastEventAt=:t, lastEventType=:k",
                     ExpressionAttributeValues={":t": int(time.time()),
