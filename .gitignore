@@ -19,3 +19,5 @@ lambdas/*/__pycache__/
 .env
 credentials
 .backup-*.html
+lambdas/**/*.so
+lambdas/**/bin/
