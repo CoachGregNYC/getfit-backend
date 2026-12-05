@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.2 = GET /me/races (coach RACE# rows + active enrollment races; future only; daysUntil).
+"""GET FIT API v64.3 = roster carries Strava health fields (Members column).
+GET FIT API v64.2 = GET /me/races (coach RACE# rows + active enrollment races; future only; daysUntil).
 GET FIT API v64.1 = POST /coach/plans/delete (409 while actively enrolled unless force; removes PLAN# META+SESSION rows).
 GET FIT API v64.0 = birthdays (PROFILE.birthDate; age + nextBirthdayDays in /me/profile and roster; POST /coach/athletes/birthday).
 GET FIT API v60.4 = next week delivered on Sunday (Mon-Sat see through this Sunday; Sunday sees through next Sunday).
@@ -1767,6 +1768,11 @@ def lambda_handler(event, context):
                     "nextBirthdayDays": _days_to_birthday(prof.get("birthDate")),
                     # v61 integrations
                     "stravaLinked": bool(strava_row),
+                    # v64.3 strava health for the Members column
+                    "stravaLastEventAt": (strava_row or {}).get("lastEventAt"),
+                    "stravaLastReconcileAt": (strava_row or {}).get("lastReconcileAt"),
+                    "stravaLastMatched": {k: (strava_row or {}).get("lastMatched", {}).get(k) for k in ("date", "type", "at")} if (strava_row or {}).get("lastMatched") else None,
+                    "stravaLastUnmatched": {k: (strava_row or {}).get("lastUnmatched", {}).get(k) for k in ("date", "reason", "at")} if (strava_row or {}).get("lastUnmatched") else None,
                     "stravaConnectedAt": _link_ts(strava_row),
                     "whoopLinked": bool(whoop_row),
                     "whoopConnectedAt": _link_ts(whoop_row)})
