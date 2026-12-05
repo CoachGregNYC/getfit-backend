@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.0 = birthdays (PROFILE.birthDate; age + nextBirthdayDays in /me/profile and roster; POST /coach/athletes/birthday).
+"""GET FIT API v64.1 = POST /coach/plans/delete (409 while actively enrolled unless force; removes PLAN# META+SESSION rows).
+GET FIT API v64.0 = birthdays (PROFILE.birthDate; age + nextBirthdayDays in /me/profile and roster; POST /coach/athletes/birthday).
 GET FIT API v60.4 = next week delivered on Sunday (Mon-Sat see through this Sunday; Sunday sees through next Sunday).
 GET FIT API v60.3 = profile photos (presign kind=profile, photoKey on PROFILE, photoUrl in roster) + GET /me/profile + POST /coach/athletes/photo.
 GET FIT API v59.4 = v59.3 + athlete groups (tags) + archived flag in the roster. Route: POST /coach/athletes/tags.
@@ -24,7 +25,7 @@ Looping: delivered week D serves content week ((D-1) mod totalWeeks)+1.
 """
 import json, os, re, csv, io, uuid, random, datetime
 import boto3
-from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.conditions import Key, Attr
 from decimal import Decimal
 
 TABLE = boto3.resource("dynamodb").Table("GetFit")
@@ -1532,6 +1533,46 @@ def lambda_handler(event, context):
                 UpdateExpression="SET archived = :v",
                 ExpressionAttributeValues={":v": arch})
             return _resp(200, {"ok": True, "archived": arch})
+        if rk == "POST /coach/plans/delete":   # v64.1 — remove a program; blocked while anyone is actively on it
+            b = _body(event); pid = str(b.get("planId") or "").strip(); force = bool(b.get("force"))
+            if not pid: return _resp(400, {"error": "planId required"})
+            if pid in ("my-workouts", "coach-extras", "c2-wod"): return _resp(400, {"error": f"{pid} is a system plan"})
+            meta = TABLE.get_item(Key={"PK": f"PLAN#{pid}", "SK": "META"}).get("Item")
+            if not meta: return _resp(404, {"error": "plan not found"})
+            # who is on it
+            enr, lek = [], None
+            while True:
+                kw = {"FilterExpression": Attr("SK").begins_with("ENROLLMENT#") & Attr("planId").eq(pid)}
+                if lek: kw["ExclusiveStartKey"] = lek
+                sc = TABLE.scan(**kw); enr += sc.get("Items", []); lek = sc.get("LastEvaluatedKey")
+                if not lek: break
+            active = [e for e in enr if e.get("status") == "active"]
+            def _nm(e):
+                p = TABLE.get_item(Key={"PK": e["PK"], "SK": "PROFILE"}).get("Item") or {}
+                return p.get("name") or p.get("nickname") or p.get("username") or e["PK"].replace("USER#", "")[:8]
+            if active and not force:
+                return _resp(409, {"error": "athletes are enrolled", "active": [_nm(e) for e in active],
+                                   "title": meta.get("title", ""), "hint": "end their enrollments first, or pass force:true"})
+            # delete every PLAN#<pid> row
+            n, lek = 0, None
+            while True:
+                kw = {"KeyConditionExpression": Key("PK").eq(f"PLAN#{pid}")}
+                if lek: kw["ExclusiveStartKey"] = lek
+                q = TABLE.query(**kw)
+                with TABLE.batch_writer() as bw:
+                    for it in q.get("Items", []):
+                        bw.delete_item(Key={"PK": it["PK"], "SK": it["SK"]}); n += 1
+                lek = q.get("LastEvaluatedKey")
+                if not lek: break
+            # forced: mark active enrollments ended so the app stops expecting sessions
+            ended = 0
+            if force:
+                for e in active:
+                    TABLE.update_item(Key={"PK": e["PK"], "SK": e["SK"]}, UpdateExpression="SET #s = :e, endedReason = :r",
+                                      ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":e": "ended", ":r": "plan-deleted"}); ended += 1
+            print(f"v64.1 plan delete {pid} '{meta.get('title','')}' rows={n} enrollmentsEnded={ended} by {sub}")
+            return _resp(200, {"ok": True, "planId": pid, "title": meta.get("title", ""), "rowsDeleted": n,
+                               "enrollmentsEnded": ended, "historyKept": len(enr) - len(active)})
         if rk == "POST /coach/plans/rename":
             b = _body(event)
             pid = b["planId"]; new_title = (b.get("title") or "").strip()
