@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v60.4 = next week delivered on Sunday (Mon-Sat see through this Sunday; Sunday sees through next Sunday).
+"""GET FIT API v64.0 = birthdays (PROFILE.birthDate; age + nextBirthdayDays in /me/profile and roster; POST /coach/athletes/birthday).
+GET FIT API v60.4 = next week delivered on Sunday (Mon-Sat see through this Sunday; Sunday sees through next Sunday).
 GET FIT API v60.3 = profile photos (presign kind=profile, photoKey on PROFILE, photoUrl in roster) + GET /me/profile + POST /coach/athletes/photo.
 GET FIT API v59.4 = v59.3 + athlete groups (tags) + archived flag in the roster. Route: POST /coach/athletes/tags.
 GET FIT API v59.3 = v59.2 + self-logged workouts (POST /me/sessions) start the comment thread like /logs does.
@@ -71,6 +72,33 @@ def _resp(code, body):
 # v57-row-brick-types
 def _claims(e): return e["requestContext"]["authorizer"]["jwt"]["claims"]
 def _is_coach(e): return "coaches" in str(_claims(e).get("cognito:groups", ""))
+
+# v64.0 birthdays
+def _parse_birth(v):
+    """'YYYY-MM-DD' -> date, or None. Rejects nonsense (before 1920, under 5 years old)."""
+    try:
+        d = datetime.date.fromisoformat(str(v)[:10])
+    except Exception:
+        return None
+    t = _today()
+    if d.year < 1920 or d > t.replace(year=t.year - 5): return None
+    return d
+def _age_from_birth(v, today=None):
+    d = _parse_birth(v)
+    if not d: return None
+    t = today or _today()
+    return t.year - d.year - ((t.month, t.day) < (d.month, d.day))
+def _days_to_birthday(v, today=None):
+    """0 = today. Feb 29 birthdays celebrate Feb 28 in non-leap years."""
+    d = _parse_birth(v)
+    if not d: return None
+    t = today or _today()
+    def nxt(y):
+        try: return datetime.date(y, d.month, d.day)
+        except ValueError: return datetime.date(y, 2, 28)
+    n = nxt(t.year)
+    if n < t: n = nxt(t.year + 1)
+    return (n - t).days
 def _body(e): return json.loads(e.get("body") or "{}", parse_float=Decimal)
 def _py_weekday(wd): return (int(wd) - 2) % 7
 def _first_on_or_after(start, wd):
@@ -1066,6 +1094,10 @@ def lambda_handler(event, context):
         if rk == "POST /me/profile":
             b = _body(event)
             allowed = {k: str(b[k])[:80] for k in ("nickname", "firstName", "lastName", "email") if k in b}  # v44-profile-email
+            if "birthDate" in b:   # v64.0: "" clears; otherwise must parse
+                _bd = str(b.get("birthDate") or "").strip()
+                if _bd and not _parse_birth(_bd): return _resp(400, {"error": "birthDate must be YYYY-MM-DD"})
+                allowed["birthDate"] = _bd[:10]
             if not allowed: return _resp(400, {"error": "nothing to update"})
             upd = ", ".join(f"#{k} = :{k}" for k in allowed)
             TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"},
@@ -1233,6 +1265,9 @@ def lambda_handler(event, context):
             out["coached"] = bool((prof.get("GSI1PK") or "").startswith("COACH#"))
             out["photoUrl"] = _photo_url(prof.get("photoKey"))
             out["tags"] = [str(t) for t in (prof.get("tags") or [])]
+            out["birthDate"] = prof.get("birthDate", "")   # v64.0
+            out["age"] = _age_from_birth(prof.get("birthDate"))
+            out["nextBirthdayDays"] = _days_to_birthday(prof.get("birthDate"))
             return _resp(200, out)
         if rk == "POST /photos/presign":
             b = _body(event)
@@ -1263,6 +1298,15 @@ def lambda_handler(event, context):
 
         if rk.startswith("GET /coach") or rk.startswith("POST /coach"):
             if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+        if rk == "POST /coach/athletes/birthday":   # v64.0 — coach sets/clears an athlete's birthday
+            b = _body(event); a = b.get("athleteSub") or ""
+            if not a: return _resp(400, {"error": "athleteSub required"})
+            _bd = str(b.get("birthDate") or "").strip()[:10]
+            if _bd and not _parse_birth(_bd): return _resp(400, {"error": "birthDate must be YYYY-MM-DD"})
+            TABLE.update_item(Key={"PK": f"USER#{a}", "SK": "PROFILE"}, UpdateExpression="SET birthDate = :b",
+                              ConditionExpression="attribute_exists(SK)", ExpressionAttributeValues={":b": _bd})
+            return _resp(200, {"ok": True, "birthDate": _bd, "age": _age_from_birth(_bd),
+                               "nextBirthdayDays": _days_to_birthday(_bd)})
         if rk == "POST /coach/athletes/photo":   # v60.3 — coach uploads a photo for an athlete
             b = _body(event); a = b.get("athleteSub") or ""
             if not a: return _resp(400, {"error": "athleteSub required"})
@@ -1657,6 +1701,10 @@ def lambda_handler(event, context):
                     "tags": [str(t) for t in (prof.get("tags") or [])],
                     "archived": bool(prof.get("archived")),
                     "photoUrl": _photo_url(prof.get("photoKey")),   # v60.3
+                    # v64.0 birthdays
+                    "birthDate": prof.get("birthDate", ""),
+                    "age": _age_from_birth(prof.get("birthDate")),
+                    "nextBirthdayDays": _days_to_birthday(prof.get("birthDate")),
                     # v61 integrations
                     "stravaLinked": bool(strava_row),
                     "stravaConnectedAt": _link_ts(strava_row),
