@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.3 = roster carries Strava health fields (Members column).
+"""GET FIT API v64.4 = edit training days after enrolling (GET /me/enrollments/schedule, POST /me|/coach/enrollments/reschedule).
+GET FIT API v64.3 = roster carries Strava health fields (Members column).
 GET FIT API v64.2 = GET /me/races (coach RACE# rows + active enrollment races; future only; daysUntil).
 GET FIT API v64.1 = POST /coach/plans/delete (409 while actively enrolled unless force; removes PLAN# META+SESSION rows).
 GET FIT API v64.0 = birthdays (PROFILE.birthDate; age + nextBirthdayDays in /me/profile and roster; POST /coach/athletes/birthday).
@@ -516,6 +517,104 @@ def materialize(user_sub, plan_id, start_str, chosen, coach_managed, coach_sub=N
                 "coachManaged": coach_managed, "logStatus": "pending"})
     return {"enrollmentId": enroll_id, "sessionsCreated": len(dated),
             "firstSession": min(d for d,_ in dated).isoformat()}, None
+
+# ---------- v64.4 EDIT SCHEDULE ----------
+def _enrollment_sched_rows(user_sub, enrollment_id):
+    rows, lek = [], None
+    while True:
+        kw = {"KeyConditionExpression": Key("PK").eq(f"USER#{user_sub}") & Key("SK").begins_with("SCHED#"),
+              "FilterExpression": Attr("enrollmentId").eq(enrollment_id)}
+        if lek: kw["ExclusiveStartKey"] = lek
+        q = TABLE.query(**kw); rows += q.get("Items", []); lek = q.get("LastEvaluatedKey")
+        if not lek: break
+    return rows
+
+def _sub_row_for(user_sub, enrollment_id):
+    r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{user_sub}") & Key("SK").begins_with("SUB#"))
+    for it in r.get("Items", []):
+        if it.get("enrollmentId") == enrollment_id: return it
+    return None
+
+def _week_key(row):
+    return int(row.get("deliveredWeek") or row.get("weekNumber") or 0)
+
+def _schedule_info(user_sub, enrollment_id):
+    """What the app needs to show the editor."""
+    enr = TABLE.get_item(Key={"PK": f"USER#{user_sub}", "SK": f"ENROLLMENT#{enrollment_id}"}).get("Item")
+    if not enr: return None, "enrollment not found"
+    meta, sessions = load_plan(enr["planId"])
+    if not meta: return None, "plan not found"
+    floating = bool(meta.get("isFloatingSchedule"))
+    weeks = {}
+    for x in sessions: weeks.setdefault(int(x["weekNumber"]), []).append(x)
+    K = max((len(v) for v in weeks.values()), default=0)
+    sub = _sub_row_for(user_sub, enrollment_id)
+    slots = [int(w) for w in ((sub or {}).get("chosenWeekdays") or enr.get("chosenWeekdays") or [])]
+    rows = _enrollment_sched_rows(user_sub, enrollment_id)
+    today = _today()
+    future = [r for r in rows if (r.get("scheduledDate") or "") > today.isoformat()]
+    if not slots and future:
+        # infer from the first fully-future week, in session order
+        by_week = {}
+        for r in future: by_week.setdefault(_week_key(r), []).append(r)
+        if by_week:
+            w = min(by_week); ws = sorted(by_week[w], key=lambda r: r["SK"])
+            slots = [datetime.date.fromisoformat(r["scheduledDate"]).isoweekday() % 7 + 1 for r in ws]
+    movable = [r for r in future if r.get("logStatus") not in ("complete", "missed")
+               and not r.get("logPieceResults") and not r.get("photoKeys") and not int(r.get("commentCount") or 0)]
+    first_editable = None
+    if movable:
+        by_week = {}
+        for r in rows: by_week.setdefault(_week_key(r), []).append(r)
+        for w in sorted(by_week):
+            if all((r.get("scheduledDate") or "") > today.isoformat() for r in by_week[w]):
+                first_editable = min(r["scheduledDate"] for r in by_week[w]); break
+    return {"enrollmentId": enrollment_id, "planTitle": enr.get("planTitle", ""), "floating": floating,
+            "sessionsPerWeek": K, "chosenWeekdays": slots, "firstEditableDate": first_editable,
+            "futureSessions": len(future), "movableSessions": len(movable)}, None
+
+def _reschedule_enrollment(user_sub, enrollment_id, new_slots):
+    info, err = _schedule_info(user_sub, enrollment_id)
+    if err: return None, err
+    if not info["floating"]: return None, "this plan has a fixed schedule"
+    K = info["sessionsPerWeek"]
+    slots = [int(w) for w in new_slots or []]
+    if len(slots) != K or any(w < 1 or w > 7 for w in slots) or len(set(slots)) != K:
+        return None, f"pick {K} different days"
+    rows = _enrollment_sched_rows(user_sub, enrollment_id)
+    today_iso = _today().isoformat()
+    by_week = {}
+    for r in rows: by_week.setdefault(_week_key(r), []).append(r)
+    future_weeks = sorted(w for w, rs in by_week.items() if all((r.get("scheduledDate") or "") > today_iso for r in rs))
+    if not future_weeks: return None, "nothing left to move — every remaining week has already started"
+    w0 = future_weeks[0]
+    old_first = datetime.date.fromisoformat(min(r["scheduledDate"] for r in by_week[w0]))
+    # new anchor: the first occurrence of the new first weekday on/after Monday of old_first's week, but never in the past
+    monday = old_first - datetime.timedelta(days=old_first.weekday())
+    anchor = _first_on_or_after(monday, slots[0])
+    if anchor.isoformat() <= today_iso: anchor = _first_on_or_after(_today() + datetime.timedelta(days=1), slots[0])
+    moved, kept = 0, 0
+    with TABLE.batch_writer() as bw:
+        for w in future_weeks:
+            ws = sorted(by_week[w], key=lambda r: r["SK"])
+            for idx, r in enumerate(ws):
+                if r.get("logStatus") in ("complete", "missed") or r.get("logPieceResults") or r.get("photoKeys") or int(r.get("commentCount") or 0):
+                    kept += 1; continue
+                slot = slots[min(idx, K - 1)]
+                d = anchor + datetime.timedelta(days=(w - w0) * 7 + ((slot - slots[0]) % 7))
+                if d.isoformat() == r.get("scheduledDate"): continue
+                uid = r["SK"].split("#")[-1]
+                new = dict(r); new["SK"] = f"SCHED#{d.isoformat()}#{uid}"; new["scheduledDate"] = d.isoformat()
+                new["rescheduledFrom"] = r.get("scheduledDate"); new["rescheduledAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                bw.delete_item(Key={"PK": r["PK"], "SK": r["SK"]}); bw.put_item(Item=new); moved += 1
+    TABLE.update_item(Key={"PK": f"USER#{user_sub}", "SK": f"ENROLLMENT#{enrollment_id}"},
+                      UpdateExpression="SET chosenWeekdays = :s", ExpressionAttributeValues={":s": slots})
+    sub = _sub_row_for(user_sub, enrollment_id)
+    if sub:
+        TABLE.update_item(Key={"PK": sub["PK"], "SK": sub["SK"]}, UpdateExpression="SET chosenWeekdays = :s",
+                          ExpressionAttributeValues={":s": slots})
+    print(f"v64.4 reschedule {enrollment_id} -> {slots}: moved={moved} kept={kept} fromWeek={w0} anchor={anchor}")
+    return {"ok": True, "moved": moved, "kept": kept, "fromWeek": w0, "firstNewDate": anchor.isoformat(), "chosenWeekdays": slots}, None
 
 # ---------- SUBSCRIPTIONS ----------
 def deliver_sub_weeks(user_sub, sub, n_weeks=4):
@@ -1117,6 +1216,14 @@ def lambda_handler(event, context):
                 except Exception as e:
                     print(f"v44 email attr update failed: {e}")
             return _resp(200, {"ok": True, "updated": list(allowed)})
+        if rk == "GET /me/enrollments/schedule":   # v64.4
+            q = event.get("queryStringParameters") or {}
+            info, err = _schedule_info(sub, q.get("enrollmentId") or "")
+            return _resp(404 if err else 200, info if info else {"error": err})
+        if rk == "POST /me/enrollments/reschedule":   # v64.4 — athlete edits training days
+            b = _body(event)
+            out, err = _reschedule_enrollment(sub, str(b.get("enrollmentId") or ""), b.get("chosenWeekdays"))
+            return _resp(400 if err else 200, out if out else {"error": err})
         if rk == "POST /me/enrollments/leave":  # v47-leave-plan
             b = _body(event)
             eid = b.get("enrollmentId")
@@ -1553,6 +1660,11 @@ def lambda_handler(event, context):
                 UpdateExpression="SET archived = :v",
                 ExpressionAttributeValues={":v": arch})
             return _resp(200, {"ok": True, "archived": arch})
+        if rk == "POST /coach/enrollments/reschedule":   # v64.4 — coach edits an athlete's training days
+            b = _body(event); a = b.get("athleteSub") or ""
+            if not a: return _resp(400, {"error": "athleteSub required"})
+            out, err = _reschedule_enrollment(a, str(b.get("enrollmentId") or ""), b.get("chosenWeekdays"))
+            return _resp(400 if err else 200, out if out else {"error": err})
         if rk == "POST /coach/plans/delete":   # v64.1 — remove a program; blocked while anyone is actively on it
             b = _body(event); pid = str(b.get("planId") or "").strip(); force = bool(b.get("force"))
             if not pid: return _resp(400, {"error": "planId required"})
