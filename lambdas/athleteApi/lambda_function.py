@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.7 = /me/schedule marks benchmark-setting sessions (establishesBenchmark); one BENCH row per time trial across nearby dates; deleting a time trial removes the server copy too.
+"""GET FIT API v64.8 = /me/schedule sends planWeeks (total weeks in the plan) and titles time-trial sessions "Today's Time Trial".
+GET FIT API v64.7 = /me/schedule marks benchmark-setting sessions (establishesBenchmark); one BENCH row per time trial across nearby dates; deleting a time trial removes the server copy too.
 GET FIT API v64.6 = v64.5 also fires when the session text is a bare time trial ("5k TT") but the type chip says run (dashboard-added sessions).
 GET FIT API v64.5 = a completed time-trial session writes its benchmark (POST /logs; see _tt_benchmark).
 GET FIT API v64.4 = edit training days after enrolling (GET /me/enrollments/schedule, POST /me|/coach/enrollments/reschedule).
@@ -393,7 +394,8 @@ def athlete_title(category, label, session_type, raw_text=""):
         return f"Swim {m.group(1)}" if m else (f"Swim \u00b7 {lab}" if lab else "Swim")
     if cat in ("run", ""):
         # v60.1: name by the resolved type so a BIKE/SWIM/ROW cell in a run plan isn't called a run
-        word = {"swim": "Swim", "bike": "Bike", "row": "Row", "rest": "Rest", "conditioning": "WOD"}.get(session_type, "Run")
+        word = {"swim": "Swim", "bike": "Bike", "row": "Row", "rest": "Rest", "conditioning": "WOD",
+                "timeTrial": "Time Trial"}.get(session_type, "Run")   # v64.8
         return f"Today's {word} \u00b7 {lab}" if lab and not lab.lower().startswith("day") else f"Today's {word}"
     if cat == "conditioning":
         import re as _re
@@ -1407,6 +1409,19 @@ def lambda_handler(event, context):
                 if not _s.get("establishesBenchmark"):
                     _eb = stype_bench(str(_s.get("rawText") or ""))[1]
                     if _eb in TT_DISTANCE_M: _s["establishesBenchmark"] = _eb
+            _pw = {}   # v64.8: total weeks in the plan, so the app can say "Week 3 of 6"
+            for _s in items:
+                _pid = _s.get("planId")
+                if _pid and _pid not in ("my-workouts", "coach-extras", "c2-wod"):
+                    if _pid not in _pw:
+                        try:
+                            _pw[_pid] = int((TABLE.get_item(Key={"PK": f"PLAN#{_pid}", "SK": "META"}).get("Item") or {}).get("durationWeeks") or 0)
+                        except Exception as e:
+                            print(f"[v64.8] planWeeks lookup failed for {_pid} (non-fatal): {e}"); _pw[_pid] = 0
+                    if _pw[_pid] > 0: _s["planWeeks"] = _pw[_pid]
+                _t = str(_s.get("title") or "")   # v64.8: sessions delivered before this version say "Today's Run"
+                if _s.get("establishesBenchmark") and _t.startswith("Today's Run"):
+                    _s["title"] = "Today's Time Trial" + _t[len("Today's Run"):]
             er = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
                              Key("SK").begins_with("ENROLLMENT#"))
             managed = {e.get("enrollmentId") for e in er.get("Items", [])
