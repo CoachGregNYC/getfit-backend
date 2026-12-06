@@ -168,6 +168,16 @@ body.feed-mode .card{display:none}
 body.feed-mode .card.feedcard{display:block}
 body.feed-mode .abar{display:flex}
 /* v5.0.1 phone pass — home-screen web app */
+/* v5.4.4 week list view (phone default) */
+#wk .wday{border-top:1px solid #e5e9f2;padding:8px 0}
+#wk .wday:first-child{border-top:0}
+#wk .wdh{display:flex;align-items:baseline;gap:8px;font-weight:700;color:var(--navy);font-size:14px}
+#wk .wdh .dt{color:var(--muted);font-weight:500;font-size:12px}
+#wk .wdh.today .dn{background:var(--navy);color:#fff;border-radius:999px;padding:1px 8px}
+#wk .wdh .wadd{margin-left:auto;background:none;border:0;color:var(--steel);font-size:18px;line-height:1;cursor:pointer}
+#wk .ws{display:flex;align-items:center;gap:8px;margin:6px 0 0;padding:9px 10px;border-radius:10px;color:#fff;font-size:14px;cursor:pointer}
+#wk .ws .pt{opacity:.8;font-size:12px;margin-left:auto;white-space:nowrap}
+#wk .rest{color:var(--muted);font-size:13px;margin-top:4px}
 @media (max-width:640px){
   body{padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
   body.authed #sidebar{flex-wrap:wrap;padding:6px 10px;gap:6px;position:sticky;top:0;z-index:40;align-items:center}
@@ -246,7 +256,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.4.3</div>
+    <div>v5.4.4</div>
   </div>
 </aside>
 <div class="main">
@@ -375,10 +385,12 @@ body.feed-mode .abar{display:flex}
               <h3 id="mtitle"></h3>
               <button class="ghost" onclick="nav(1)">&rarr;</button>
               <button class="ghost" onclick="goToday()">Today</button>
+              <button class="ghost" id="viewTog" onclick="toggleCalView()" title="Month grid / week list">Week</button>
             </div>
-            <div class="muted">drag to move &middot; click a session to edit &middot; click an empty day to add</div>
+            <div class="muted" id="calHint">drag to move &middot; click a session to edit &middot; click an empty day to add</div>
           </div>
           <div id="cal"></div>
+          <div id="wk" style="display:none"></div>
         </div>
       </div>
       <div id="panel" class="card"></div>
@@ -1206,7 +1218,15 @@ async function assign(){
     :(d.error||"failed");
   loadAthletes(); loadCal();
 }
+/* v5.4.4: month grid vs week list. Phones default to the week list; the choice is remembered. */
+let CALVIEW=(function(){try{return localStorage.getItem("calView")||(window.matchMedia("(max-width:640px)").matches?"week":"month")}catch(e){return "month"}})();
+let curWeek=(function(){const t=new Date();t.setHours(0,0,0,0);t.setDate(t.getDate()-((t.getDay()+6)%7));return t})();   // Monday of this week
+function toggleCalView(){ CALVIEW=CALVIEW==="week"?"month":"week"; try{localStorage.setItem("calView",CALVIEW)}catch(e){} closePanel(); loadCal(); }
+const _iso=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
 async function loadCal(){
+  if(CALVIEW==="week"){ const a=new Date(curWeek), b=new Date(curWeek); b.setDate(b.getDate()+6); return loadWeek(a,b); }
+  document.getElementById("viewTog").textContent="Week"; cal.style.display=""; wk.style.display="none";
+  document.getElementById("calHint").textContent="drag to move · click a session to edit · click an empty day to add";
   const f=new Date(cur.getFullYear(),cur.getMonth(),1),l=new Date(cur.getFullYear(),cur.getMonth()+1,0);
   const frm=f.toISOString().slice(0,10),to=l.toISOString().slice(0,10),w=athlete.value;
   const d= w===MYSUB ? await api(`/me/schedule?from=${frm}&to=${to}`)
@@ -1238,7 +1258,25 @@ function render(first,last){
   }
   cal.innerHTML=html;
 }
-function nav(n){closePanel();cur=new Date(cur.getFullYear(),cur.getMonth()+n,1);loadCal()}
+function nav(n){closePanel(); if(CALVIEW==="week"){curWeek.setDate(curWeek.getDate()+7*n);} else {cur=new Date(cur.getFullYear(),cur.getMonth()+n,1);} loadCal()}
+async function loadWeek(a,b){
+  document.getElementById("viewTog").textContent="Month"; cal.style.display="none"; wk.style.display="";
+  document.getElementById("calHint").textContent="tap a session to edit · + adds a workout";
+  const frm=_iso(a),to=_iso(b),w=athlete.value;
+  const d= w===MYSUB ? await api(`/me/schedule?from=${frm}&to=${to}`) : await api(`/coach/schedule?athleteSub=${w}&from=${frm}&to=${to}`);
+  sessions=d.sessions||[];
+  const sameMonth=a.getMonth()===b.getMonth();
+  mtitle.textContent=a.toLocaleDateString("en-US",{month:"short",day:"numeric"})+" – "+b.toLocaleDateString("en-US",sameMonth?{day:"numeric"}:{month:"short",day:"numeric"});
+  const TODAYISO=_iso(new Date()); let html="";
+  for(let i=0;i<7;i++){
+    const d0=new Date(a); d0.setDate(a.getDate()+i); const iso=_iso(d0);
+    const t=sessions.filter(s=>s.scheduledDate===iso);
+    html+=`<div class="wday"><div class="wdh${iso===TODAYISO?" today":""}"><span class="dn">${d0.toLocaleDateString("en-US",{weekday:"short"})}</span><span class="dt">${d0.toLocaleDateString("en-US",{month:"short",day:"numeric"})}</span><button class="wadd" title="Add a workout" onclick='openAdd("${iso}")'>+</button></div>`+
+      (t.length?t.map(s=>{const st=s.logStatus==="complete"?"✓ ":s.logStatus==="missed"?"✗ ":"";
+        return `<div class="ws" style="background:${planColor(s.planTitle||"")}" onclick='openSess("${s.SK}")'>${st}${esc(s.coachTitle||s.title||"")}${s.commentCount?`<span class="cm${s.lastCommentBy==="athlete"?" wait":""}">💬${s.lastCommentBy==="athlete"?s.commentCount:""}</span>`:""}<span class="pt">${esc((s.planTitle||"").slice(0,22))}</span></div>`}).join(""):`<div class="rest">Rest</div>`)+`</div>`;
+  }
+  wk.innerHTML=html;
+}
 function dayClick(ev,iso){
   if(ev.target.closest(".sess"))return;
   openAdd(iso);
@@ -1379,7 +1417,7 @@ async function createSess(){
   if(d.ok){closePanel();loadCal()}
   else admsg.textContent=d.error||"add failed";
 }
-function goToday(){closePanel();cur=new Date();loadCal()}
+function goToday(){ const t=new Date();t.setHours(0,0,0,0);t.setDate(t.getDate()-((t.getDay()+6)%7));curWeek=t; closePanel();cur=new Date();loadCal()}
 async function loadRaces(){
   racemsg.textContent="Loading…"; raceBody.innerHTML="";
   const d=await api(`/coach/enrollments?athleteSub=${athlete.value}`);
