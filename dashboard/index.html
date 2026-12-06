@@ -256,7 +256,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.4.4</div>
+    <div>v5.4.5</div>
   </div>
 </aside>
 <div class="main">
@@ -1689,6 +1689,7 @@ function toggleGroup(g,forceOpen){
 /* ---- v4.1.0 Admin: Members + Builds ---- */
 // Release ledger — one line per build. Keep newest first. status: dev | live | old | rej
 const RELEASES=[
+  {store:"1.5",build:"1.5 (25)",released:"2026-12-06",status:"rev",what:"Edit training days after enrolling; race countdown (Calendar + Today, flag on race day); birthday (Me row, one-time ask, greeting); Strava health line + details; Sunday delivery copy; pace labels follow distance unit; Bodyweight benchmark; one-time floating plans pick days; day picker sized from sessions/week; sync plan category from catalog"},
   {store:"1.4.1",build:"1.4.1 (24)",released:"2026-12-05",status:"live",what:"Per-movement units (lb/kg per lift, m/km/yd/mi per session; global toggle removed); Wendler days log every set with working weights; tappable 1RM hint; no race toggle on strength plans; decimal weights save"},
   {store:"1.4",build:"1.4 (23)",released:"2026-11-12",status:"old",what:"One row per set for lifts; marketplace sorted by shelf (Swim & Lift section); in-app update banner; clearer missing-benchmark hints; strength row layout fix on small screens"},
   {store:"1.3",build:"1.3 (22)",released:"2026-11-08",status:"old",what:"Profile as tiles (Me/Integrations/Membership/Support), profile photo upload, duplicate-account guard, programming drops Monday, startup sync coalescing, benchmarks post once"},
