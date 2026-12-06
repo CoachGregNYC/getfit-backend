@@ -70,6 +70,9 @@ def _fresh_token(rec):
             ":r": tok["refresh_token"], ":e": int(tok["expires_at"])})
     return tok["access_token"]
 
+# v5.4 (2026-12-06): a second, shorter activity no longer replaces a longer one already attached to
+#   the session (a 4-minute restart was overwriting the real long run). Longest moving time wins;
+#   a tie keeps the first. Also fixes a NameError on the multi-account log line.
 # v5.2 (2026-11-07): same-day session wins even if already logged (no sliding to adjacent days).
 # v5.1 (2026-11-07): paginated scans (root cause of Rusty's zero matches) + more sport mappings.
 # v5 (2026-11-07): hourly reconcile + backfill + webhook logging + deauth (see below).
@@ -153,7 +156,7 @@ def _match_activity(recs, token, act, source="webhook"):
         subs = [x["PK"].replace("USER#", "") for x in recs]
         with_sched = [x for x in recs if _has_schedule_near(x["PK"].replace("USER#", ""), date)]
         if with_sched: rec = with_sched[0]
-        print(f"strava athlete {owner_id} linked to {len(recs)} accounts {subs}; using {rec['PK']}")
+        print(f"strava athlete {(act.get('athlete') or {}).get('id')} linked to {len(recs)} accounts {subs}; using {rec['PK']}")   # v5.4
     sub = rec["PK"].replace("USER#", "")
     cands = _cands(sub, date, stype, include_logged=True); reason = ""
     if cands and all(c.get("logStatus") in ("complete", "missed") for c in cands):
@@ -175,6 +178,22 @@ def _match_activity(recs, token, act, source="webhook"):
             UpdateExpression="SET lastUnmatched=:u",
             ExpressionAttributeValues={":u": {"activityId": int(activity_id),
                 "date": date, "type": stype, "candidates": 0, "reason": reason,
+                "name": (act.get("name") or "")[:80], "at": int(time.time())}})
+        return
+    # v5.4: a second, shorter activity must not replace a longer one already on this session
+    _cur = cands[0].get("stravaSuggestion") or {}
+    _new_secs = int(act.get("moving_time") or 0)
+    try:
+        _cur_id = int(_cur.get("activityId") or 0); _cur_secs = int(_cur.get("movingTimeSeconds") or 0)
+    except Exception:
+        _cur_id, _cur_secs = 0, 0
+    if _cur_id and _cur_id != int(activity_id) and _cur_secs >= _new_secs:
+        print(f"kept longer activity ({source}): {cands[0]['SK']} keeps {_cur_id} ({_cur_secs}s); skipped {activity_id} ({_new_secs}s) sub {sub}")
+        TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": "STRAVA"},
+            UpdateExpression="SET lastUnmatched=:u",
+            ExpressionAttributeValues={":u": {"activityId": int(activity_id),
+                "date": date, "type": stype, "candidates": 1,
+                "reason": f"shorter than the activity already on that session (kept {_cur_id})",
                 "name": (act.get("name") or "")[:80], "at": int(time.time())}})
         return
     laps = []

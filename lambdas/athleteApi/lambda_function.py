@@ -1,6 +1,9 @@
 import numbers
 import datetime
-"""GET FIT API v64.4 = edit training days after enrolling (GET /me/enrollments/schedule, POST /me|/coach/enrollments/reschedule).
+"""GET FIT API v64.7 = /me/schedule marks benchmark-setting sessions (establishesBenchmark); one BENCH row per time trial across nearby dates; deleting a time trial removes the server copy too.
+GET FIT API v64.6 = v64.5 also fires when the session text is a bare time trial ("5k TT") but the type chip says run (dashboard-added sessions).
+GET FIT API v64.5 = a completed time-trial session writes its benchmark (POST /logs; see _tt_benchmark).
+GET FIT API v64.4 = edit training days after enrolling (GET /me/enrollments/schedule, POST /me|/coach/enrollments/reschedule).
 GET FIT API v64.3 = roster carries Strava health fields (Members column).
 GET FIT API v64.2 = GET /me/races (coach RACE# rows + active enrollment races; future only; daysUntil).
 GET FIT API v64.1 = POST /coach/plans/delete (409 while actively enrolled unless force; removes PLAN# META+SESSION rows).
@@ -921,6 +924,115 @@ def _race_start(plan_id, race_date, chosen=None):
     start = final - datetime.timedelta(days=(W - 1) * 7 + ((slots[-1] - slots[0]) % 7))
     return start.isoformat(), None
 
+# ---------- v64.5 time trials write their benchmark ----------
+# Logging a session typed timeTrial saves a BENCH row, so plan paces written as
+# "@ N% of 5k TT" resolve to a real pace. Additive and non-fatal: a failure here
+# never blocks the log itself.
+TT_DISTANCE_M = {"5K Time Trial": 5000.0, "10K": 10000.0, "1 Mile": 1609.344,
+                 "Half Marathon": 21097.5, "10 Mile": 16093.44}
+_TT_LAP_RE = re.compile(r"\((\d+(?:\.\d+)?)\s*m\)\s*:\s*(\d{1,3}):(\d{2})(?::(\d{2}))?")
+_TT_CLOCK_RE = re.compile(r"(?<![\d:.])(\d{1,3}):(\d{2})(?::(\d{2}))?(?![\d:])")
+
+def _tt_clock(a, b, c):
+    """('24','29','') -> 1469 ; ('1','02','30') -> 3750."""
+    if c not in (None, ""): return int(a) * 3600 + int(b) * 60 + int(c)
+    return int(a) * 60 + int(b)
+
+def _tt_seconds(target_m, result_text, time_seconds, suggestion):
+    """Time for exactly target_m metres. Returns (seconds, how) or (None, why).
+    Order: logged laps (scaled to the exact distance when the run was 98-110% of it),
+    the logged time field, a single clock time in the result text, the attached Strava run."""
+    lo, hi = target_m * 0.98, target_m * 1.10
+    text = str(result_text or "")
+    secs, how = None, "no usable time on the log"
+    laps = _TT_LAP_RE.findall(text)
+    if laps:
+        dist = sum(float(d) for d, _a, _b, _c in laps)
+        tot = sum(_tt_clock(a, b, c) for _d, a, b, c in laps)
+        if tot > 0 and lo <= dist <= hi:
+            secs, how = int(round(tot * target_m / dist)), f"logged {int(round(dist))}m in {tot}s, scaled"
+    if secs is None:
+        try: ts = int(time_seconds) if time_seconds else 0
+        except Exception: ts = 0
+        if ts > 0: secs, how = ts, "logged time"
+    if secs is None and not laps:
+        clocks = _TT_CLOCK_RE.findall(text)
+        if len(clocks) == 1:
+            secs, how = _tt_clock(*clocks[0]), "time in result text"
+    if secs is None:
+        sg = suggestion if isinstance(suggestion, dict) else {}
+        try: d = float(sg.get("distanceMeters") or 0); t = int(sg.get("movingTimeSeconds") or 0)
+        except Exception: d, t = 0.0, 0
+        if t > 0 and lo <= d <= hi:
+            secs, how = int(round(t * target_m / d)), f"Strava {int(round(d))}m in {t}s, scaled"
+    if secs is None: return None, how
+    per_km = secs / (target_m / 1000.0)
+    if per_km < 150 or per_km > 600:      # faster than 2:30/km or slower than 10:00/km
+        return None, f"implausible time {secs}s ({how})"
+    return secs, how
+
+def _bench_num(v):
+    try: return float(v)
+    except Exception: return None
+
+def _bench_twins(user_sub, movement, date_iso, value, only_origin=None, exclude_origin=None):
+    """v64.7: BENCH rows for the same movement dated within 2 days and valued within 3%
+    (any value when `value` is unknown). The app uses the same rule to treat two rows as one benchmark."""
+    try: d0 = datetime.date.fromisoformat(str(date_iso)[:10])
+    except Exception: return []
+    v0 = _bench_num(value)
+    r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{user_sub}") &
+                    Key("SK").begins_with(f"BENCH#{movement}#"))
+    out = []
+    for it in r.get("Items", []):
+        try: d = datetime.date.fromisoformat(str(it.get("dateISO") or str(it["SK"]).rsplit("#", 1)[-1])[:10])
+        except Exception: continue
+        if abs((d - d0).days) > 2: continue
+        v = _bench_num(it.get("value"))
+        if v0 is not None and v0 > 0 and (v is None or abs(v - v0) / v0 > 0.03): continue
+        if only_origin is not None and it.get("origin") != only_origin: continue
+        if exclude_origin is not None and it.get("origin") == exclude_origin: continue
+        out.append(it)
+    return out
+
+def _tt_benchmark(user_sub, session_sk, b):
+    """Called after POST /logs has saved. Returns the benchmark written, or None. Never raises."""
+    try:
+        if b.get("status", "complete") != "complete": return None
+        s = TABLE.get_item(Key={"PK": f"USER#{user_sub}", "SK": session_sk}, ConsistentRead=True).get("Item") or {}
+        _raw_st, _raw_bench = stype_bench(str(s.get("rawText") or ""))
+        # v64.6: a bare "5k TT" cell counts whatever type the session was saved with
+        if s.get("sessionType") != "timeTrial" and _raw_st != "timeTrial": return None
+        movement = s.get("establishesBenchmark") or _raw_bench
+        target = TT_DISTANCE_M.get(movement or "")
+        if not target:
+            print(f"[v64.5] time trial with no known distance ({movement!r}) {session_sk} sub {user_sub}")
+            return None
+        secs, how = _tt_seconds(target, s.get("logResultText"), s.get("logTimeSeconds"), s.get("stravaSuggestion"))
+        if not secs:
+            print(f"[v64.5] no benchmark written: {how} {session_sk} sub {user_sub}")
+            return None
+        date_iso = str(s.get("scheduledDate") or _today().isoformat())[:10]
+        key = {"PK": f"USER#{user_sub}", "SK": f"BENCH#{movement}#{date_iso}"}
+        old = TABLE.get_item(Key=key).get("Item")
+        if old and old.get("origin") != "timeTrialLog":
+            # entered by the athlete or the coach for that day: theirs wins
+            print(f"[v64.5] kept existing benchmark {key['SK']} sub {user_sub}")
+            return None
+        _theirs = _bench_twins(user_sub, movement, date_iso, secs, exclude_origin="timeTrialLog")   # v64.7
+        if _theirs:
+            print(f"[v64.7] kept existing benchmark {_theirs[0]['SK']} (same result, nearby date) sub {user_sub}")
+            return None
+        TABLE.put_item(Item={**key, "itemType": "BENCH", "movement": movement, "kind": "timeTrial",
+            "value": secs, "unit": "sec", "enteredValue": None, "enteredReps": None,
+            "dateISO": date_iso, "source": "app", "origin": "timeTrialLog", "sessionSK": session_sk,
+            "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+        print(f"[v64.5] benchmark {movement} {date_iso} = {secs}s ({how}) sub {user_sub}")
+        return {"movement": movement, "dateISO": date_iso, "value": secs, "unit": "sec"}
+    except Exception as e:
+        print(f"[v64.5] time-trial benchmark failed (non-fatal): {e}")
+        return None
+
 def lambda_handler(event, context):
     if isinstance(event, dict) and event.get("task") == "deliverWeeks":
         return _resp(200, sweep_deliveries())
@@ -1291,6 +1403,10 @@ def lambda_handler(event, context):
         if rk == "GET /me/schedule":
             q = event.get("queryStringParameters") or {}
             items, count = _sched_q(sub, q.get("from"), q.get("to"))
+            for _s in items:   # v64.7: a bare "5k TT" cell sets a benchmark, whatever type it was saved with
+                if not _s.get("establishesBenchmark"):
+                    _eb = stype_bench(str(_s.get("rawText") or ""))[1]
+                    if _eb in TT_DISTANCE_M: _s["establishesBenchmark"] = _eb
             er = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
                              Key("SK").begins_with("ENROLLMENT#"))
             managed = {e.get("enrollmentId") for e in er.get("Items", [])
@@ -1364,7 +1480,8 @@ def lambda_handler(event, context):
             if c and c != (prev.get("logComment") or "").strip():
                 try: _comment_add(sub, b["sessionSK"], "athlete", sub, c)
                 except Exception as e: print(f"[v59] log->comment failed: {e}")
-            return _resp(200, {"ok": True})
+            _bm = _tt_benchmark(sub, b["sessionSK"], b)   # v64.5
+            return _resp(200, {"ok": True, **({"benchmark": _bm} if _bm else {})})
         if rk == "POST /sessions/move":
             b = _body(event)
             nsk = _move(sub, b["sessionSK"], b["newDate"])
@@ -1586,6 +1703,13 @@ def lambda_handler(event, context):
                 "enteredValue": b.get("enteredValue"), "enteredReps": b.get("enteredReps"),
                 "dateISO": date_iso, "source": b.get("source","app"),
                 "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+            if b.get("kind") == "timeTrial":   # v64.7: one row per time trial
+                try:
+                    for _t in _bench_twins(sub, movement, date_iso, b.get("value"), only_origin="timeTrialLog"):
+                        if _t["SK"] != f"BENCH#{movement}#{date_iso}":
+                            TABLE.delete_item(Key={"PK": _t["PK"], "SK": _t["SK"]})
+                            print(f"[v64.7] removed server copy {_t['SK']} (phone uploaded its own) sub {sub}")
+                except Exception as e: print(f"[v64.7] twin cleanup failed (non-fatal): {e}")
             return _resp(200, {"ok": True})
         if rk == "DELETE /me/benchmarks":  # v56-benchmark-delete
             b = _body(event)
@@ -1593,7 +1717,13 @@ def lambda_handler(event, context):
             date_iso = b.get("dateISO")
             if not movement or not date_iso:
                 return _resp(400, {"error": "movement and dateISO required"})
+            _gone = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": f"BENCH#{movement}#{date_iso}"}).get("Item") or {}   # v64.7
             TABLE.delete_item(Key={"PK": f"USER#{sub}", "SK": f"BENCH#{movement}#{date_iso}"})
+            try:   # v64.7: deleted stays deleted
+                for _t in _bench_twins(sub, movement, date_iso, _gone.get("value"), only_origin="timeTrialLog"):
+                    TABLE.delete_item(Key={"PK": _t["PK"], "SK": _t["SK"]})
+                    print(f"[v64.7] removed server copy {_t['SK']} (athlete deleted the benchmark) sub {sub}")
+            except Exception as e: print(f"[v64.7] twin cleanup failed (non-fatal): {e}")
             return _resp(200, {"ok": True, "deleted": f"BENCH#{movement}#{date_iso}"})
         if rk == "GET /coach/enrollments":
             q = event.get("queryStringParameters") or {}
