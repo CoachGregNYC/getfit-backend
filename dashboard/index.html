@@ -256,7 +256,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.4.6</div>
+    <div>v5.4.7</div>
   </div>
 </aside>
 <div class="main">
@@ -313,7 +313,7 @@ body.feed-mode .abar{display:flex}
         <button class="ghost" onclick="loadAdmin(true)">↻ Refresh</button>
       </div>
       <div id="admBuildStats" class="muted" style="margin:4px 0 10px"></div>
-      <div class="admhead">Release ledger <span style="float:right;font-weight:400;opacity:.8">App Store version ↔ build · edit RELEASES in index.html to add one</span></div>
+      <div class="admhead">Current release <span style="float:right;font-weight:400;opacity:.8">App Store version ↔ build · edit RELEASES in index.html to add one</span></div>
       <div style="overflow-x:auto"><table><thead><tr>
         <th>App Store</th><th>Build</th><th>Released</th><th>Status</th><th>What</th>
       </tr></thead><tbody id="admLedgerBody"></tbody></table></div>
@@ -1701,6 +1701,9 @@ const RELEASES=[
   {store:"—",build:"1.0 (15)",released:"2026-09-02",status:"old",what:"Last TestFlight-only build"},
 ];
 let ADMINROWS=null, ADMINTAB="members";
+/* v5.4.7: legacy releases start collapsed; the choice is remembered on this device */
+let LEGOPEN=(function(){try{return localStorage.getItem("ledgerLegacy")==="1"}catch(e){return false}})();
+function toggleLegacy(){ LEGOPEN=!LEGOPEN; try{localStorage.setItem("ledgerLegacy",LEGOPEN?"1":"0")}catch(e){} if(ADMINROWS)renderAdmin(); }
 function showAdmin(tab){
   ADMINTAB=tab; show("admin"); toggleGroup("adm",true);
   siMembers.classList.toggle("on",tab==="members"); siBuilds.classList.toggle("on",tab==="builds");
@@ -1759,7 +1762,10 @@ function renderAdmin(){
   const none=a.filter(x=>!x.lastAppBuild).length;
   admBuildStats.innerHTML=`${a.length} members${latest?` · newest reported build <b>${latest}</b> · ${onLatest} on it`:""} · ${none} not reported`;
   const stx={live:'<span class="stx live">live</span>',dev:'<span class="stx dev">in development</span>',rev:'<span class="stx rev">in review</span>',old:'<span class="stx old">superseded</span>',rej:'<span class="stx rej">rejected</span>',tf:'<span class="stx rev">TestFlight</span>'};
-  admLedgerBody.innerHTML=RELEASES.map(r=>`<tr><td>${esc(r.store)}</td><td>${esc(r.build)}</td><td>${r.released||"—"}</td><td>${stx[r.status]||""}</td><td>${esc(r.what)}</td></tr>`).join("");
+  // v5.4.7: current release (live, plus anything in review / in development) on top; superseded and rejected builds fold under "Legacy releases"
+  const _lrow=r=>`<tr><td>${esc(r.store)}</td><td>${esc(r.build)}</td><td>${r.released||"—"}</td><td>${stx[r.status]||""}</td><td>${esc(r.what)}</td></tr>`;
+  const _cur=RELEASES.filter(r=>r.status!=="old"&&r.status!=="rej"), _leg=RELEASES.filter(r=>r.status==="old"||r.status==="rej");
+  admLedgerBody.innerHTML=_cur.map(_lrow).join("")+(_leg.length?`<tr><td colspan="5" style="padding:6px 8px;background:var(--surf)"><button class="ghost" style="padding:4px 12px;font-size:13px" onclick="toggleLegacy()">${LEGOPEN?"▾":"▸"} Legacy releases (${_leg.length})</button></td></tr>`+(LEGOPEN?_leg.map(_lrow).join(""):""):"");
   const groups={}; a.forEach(x=>{const k=x.lastAppBuild?`${x.lastAppVersion||"?"} (${x.lastAppBuild})`:"not reported";(groups[k]=groups[k]||[]).push(x);});
   const keys=Object.keys(groups).sort((p,q)=>{if(p==="not reported")return 1;if(q==="not reported")return -1;return (parseInt(q.match(/\((\d+)\)/)?.[1]||0))-(parseInt(p.match(/\((\d+)\)/)?.[1]||0));});
   admBuildGroups.innerHTML=keys.map(k=>{
