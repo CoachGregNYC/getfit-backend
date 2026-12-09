@@ -1,6 +1,8 @@
 import numbers
 import datetime
-"""GET FIT API v64.8 = /me/schedule sends planWeeks (total weeks in the plan) and titles time-trial sessions "Today's Time Trial".
+"""GET FIT API v64.9.1 = pace on interval lines ("6x2 min @ 5k TT pace"), %-ranges take the low end, effort-only "@ 90%" stores no ref; reparse only stamps known time trials.
+GET FIT API v64.9 = benchmark refs survive trailing notes ("5k TT - begin taper"); a time-trial line inside a bigger cell sets establishesBenchmark; POST /coach/plans/reparse re-runs the parser over a plan.
+GET FIT API v64.8 = /me/schedule sends planWeeks (total weeks in the plan) and titles time-trial sessions "Today's Time Trial".
 GET FIT API v64.7 = /me/schedule marks benchmark-setting sessions (establishesBenchmark); one BENCH row per time trial across nearby dates; deleting a time trial removes the server copy too.
 GET FIT API v64.6 = v64.5 also fires when the session text is a bare time trial ("5k TT") but the type chip says run (dashboard-added sessions).
 GET FIT API v64.5 = a completed time-trial session writes its benchmark (POST /logs; see _tt_benchmark).
@@ -121,7 +123,26 @@ BENCH_MAP = {"5k tt":"5K Time Trial","5k time trial":"5K Time Trial","10k tt":"1
              "1 mile tt":"1 Mile","mile tt":"1 Mile","1/2 marathon tt":"Half Marathon",
              "half marathon tt":"Half Marathon","1/2 marathon":"Half Marathon",
              "10m tt":"10 Mile","10 mile tt":"10 Mile"}
-def norm_ref(r): return BENCH_MAP.get(r.strip().lower(), r.strip())
+_REF_TAIL = re.compile(r"\s*(?:[-\u2013\u2014]\s|;|\bthen\b|\brest\b|\bw/|\bwith\b|\d+\s*(?:sec|secs|min|mins|s)\b).*$", re.I | re.S)   # v64.9.1
+_TT_LINE_RE = re.compile(r"(?<!of\s)\b(" + "|".join(sorted((re.escape(k) for k in BENCH_MAP
+                         if k.endswith("tt") or "time trial" in k), key=len, reverse=True)) + r")\b")   # v64.9
+def norm_ref(r):
+    r = _REF_TAIL.sub("", r.strip()).strip()   # v64.9: "5k TT - begin taper" -> "5k TT"
+    return BENCH_MAP.get(r.lower(), r)
+_PCT_RE = re.compile(r"@\s*(\d+)(?:\s*[-\u2013]\s*\d+)?\s*%\s*(?:of\s*)?([^,\n(]*)", re.I)   # v64.9.1
+_PACE_RE = re.compile(r"@\s*([^,\n(]+?)\s+pace\b", re.I)                                          # v64.9.1
+def _pct_intensity(text):
+    """v64.9.1: '@ 75% of 5k TT' | '@ 78-80% of 5k TT' (low end) | '@ 5k TT pace' -> intensity dict, else None.
+    '@ 68%' / '@ 90% then ...' with no benchmark after it -> None (the app derives lift % from the movement's 1RM)."""
+    m = _PCT_RE.search(text)
+    if m:
+        ref = norm_ref(m.group(2))
+        return {"kind": "percentBenchmark", "value": Decimal(m.group(1)), "benchmarkRef": ref} if ref else None
+    m = _PACE_RE.search(text)
+    if m:
+        ref = norm_ref(m.group(1))
+        return {"kind": "percentBenchmark", "value": Decimal(100), "benchmarkRef": ref} if ref else None
+    return None
 def wd_cell(c):
     cl = c.strip().lower()
     for i, w in enumerate(WEEKDAYS):
@@ -207,10 +228,9 @@ def _lift_line(line):
         mv = tail_mv
     p = {"movement": mv, "sets": int(m.group("sets")), "reps": int(m.group("r1"))}
     low = body.lower()
-    pm = re.search(r"@\s*(\d+)\s*%\s*(?:of\s*)?([^,\n(]+)", body, re.I)
+    pm = _pct_intensity(body)   # v64.9.1
     if pm:
-        p["intensity"] = {"kind": "percentBenchmark", "value": Decimal(pm.group(1)),
-                          "benchmarkRef": norm_ref(pm.group(2))}
+        p["intensity"] = pm
     elif "bodyweight" in low or re.search(r"\bbw\b", low) or any(b in mv.lower() for b in BODYWEIGHT_MOVES):
         p["intensity"] = {"kind": "bodyweight"}
     rs = _rest_seconds(low)
@@ -239,18 +259,21 @@ def _piece_line(line, section, default_move, category):
         p.update(lift); return p
     timed = _timed_set_line(line) if category != "swim" else None
     if timed:
-        p.update(timed); return p
-    p["movement"] = default_move
+        p.update(timed)   # v64.9.1: don't return yet — pace + rest below still apply ("6x2 min @ 5k TT pace w/ 90 sec jog")
+        _tm = str(timed.get("movement") or "").lower()
+        if _tm.startswith("@") or "pace" in _tm or re.search(r"\btt\b|% of", _tm): p["movement"] = default_move
+    else:
+        p["movement"] = default_move
     body = re.sub(r"^\d+\s*[-\u2013]\s*\d+\s*\.\s*", "", line)
     body = re.sub(r"^[A-Za-z]\)\s*", "", body)
     # N x <distance>[unit]
-    m = re.search(r"(\d+)\s*[x\u00d7]\s*(\d+(?:\.\d+)?)\s*" + _UNITS + r"?\b", body, re.I)
+    m = None if timed else re.search(r"(\d+)\s*[x\u00d7]\s*(\d+(?:\.\d+)?)\s*" + _UNITS + r"?\b", body, re.I)
     if m:
         p["sets"] = int(m.group(1)); d = float(m.group(2)); u = (m.group(3) or "").lower()
         if "mile" in u: d = d * 1609.344
         elif u in ("k", "km"): d = d * 1000
         p["distanceMeters"] = Decimal(str(d))
-    else:
+    elif not timed:
         # bare leading distance: '400 easy' (swim) or '400m easy' / '1 mile easy'
         m2 = re.match(r"^(\d+(?:,\d{3})*)\s*" + _UNITS + r"?\b(?!\s*\.)", body, re.I)
         if m2 and (category == "swim" or m2.group(2)):
@@ -268,13 +291,9 @@ def _piece_line(line, section, default_move, category):
     # rest in min or sec, number-first or word-first
     rs = _rest_seconds(low)
     if rs: p["restSeconds"] = rs
-    # pace
-    m = re.search(r"@\s*(\d+)\s*%\s*(?:of\s*)?([^,\n(]+)", line, re.I)
-    if m:
-        p["intensity"] = {"kind": "percentBenchmark", "value": Decimal(m.group(1)), "benchmarkRef": norm_ref(m.group(2))}
-    else:
-        m = re.search(r"@\s*([^,\n(]+?)\s+pace", line, re.I)
-        if m: p["intensity"] = {"kind": "percentBenchmark", "value": Decimal(100), "benchmarkRef": norm_ref(m.group(1))}
+    # pace  (v64.9.1: one helper; ranges, effort-only %)
+    _pi = _pct_intensity(line)
+    if _pi: p["intensity"] = _pi
     if "for time" in low: p["forTime"] = True
     return p
 
@@ -314,18 +333,12 @@ def parse_cell(text):
     if m:
         p["sets"] = int(m.group(1)); d = float(m.group(2)); u = m.group(3)
         p["distanceMeters"] = Decimal(str(d * (1609.344 if "mile" in u else (1000 if u in ("k","km") else 1))))
-    m = re.search(r"(?:w/|with|rest)\s*(\d+)\s*min(?:ute)?s?\s*rest|rest\s*(\d+)\s*min", t)
-    if m: p["restSeconds"] = int(m.group(1) or m.group(2)) * 60
+    _rs = _rest_seconds(t)   # v64.9.1: minutes or seconds, number-first or word-first
+    if _rs: p["restSeconds"] = _rs
     m = re.search(r"(\d+)\s*min(?:ute)?s?\s*(?:t\b|tempo)", t)
     if m: p["durationSeconds"] = int(m.group(1)) * 60
-    m = re.search(r"@\s*(\d+)\s*%\s*(?:of\s*)?([^,\n(]+)", text, re.I)
-    if m:
-        p["intensity"] = {"kind": "percentBenchmark", "value": Decimal(m.group(1)),
-                          "benchmarkRef": norm_ref(m.group(2))}
-    else:
-        m = re.search(r"@\s*([^,\n(]+?)\s+pace", text, re.I)
-        if m: p["intensity"] = {"kind": "percentBenchmark", "value": Decimal(100),
-                                "benchmarkRef": norm_ref(m.group(1))}
+    _pi = _pct_intensity(text)   # v64.9.1: one helper; ranges, effort-only %
+    if _pi: p["intensity"] = _pi
     return p
 # Cell TYPE keywords: first line of a cell may start with e.g. "SWIM — Easy aerobic".
 # Keyword (any case) → sessionType. Checked before the text heuristics below.
@@ -365,6 +378,13 @@ def stype_bench(text):
     t = text.strip().lower()
     m = re.fullmatch(r"([\w/ .]+?)\s*(?:tt|time trial)", t)
     if m: return "timeTrial", norm_ref(t)
+    # v64.9: a time-trial line inside a bigger cell ("TEST: 5k TT", "RUN - Baseline 5k TT", "warm up\n5k TT")
+    for _ln in t.split("\n"):
+        if "@" in _ln or "%" in _ln or "pace" in _ln or " at " in f" {_ln} ": continue
+        _mm = _TT_LINE_RE.search(_ln)
+        if _mm:
+            _ref = BENCH_MAP.get(_mm.group(1))
+            if _ref in TT_DISTANCE_M: return "timeTrial", _ref
     # v60: explicit TYPE keyword on the first line wins
     first = t.split("\n", 1)[0]
     km = _TYPE_RE.match(first)
@@ -2120,6 +2140,68 @@ def lambda_handler(event, context):
                 UpdateExpression="SET durationWeeks = :w",
                 ExpressionAttributeValues={":w": nw})
             return _resp(200, {"ok": True, "durationWeeks": nw})
+        if rk == "POST /coach/plans/reparse":  # v64.9: re-run the cell parser over a plan (dry-run unless apply)
+            b = _body(event)
+            pid = b.get("planId")
+            if not pid: return _resp(400, {"error": "planId required"})
+            _apply = bool(b.get("apply")); _incl = bool(b.get("includeSchedule")); _all = bool(b.get("rewriteAll"))
+            meta = TABLE.get_item(Key={"PK": f"PLAN#{pid}", "SK": "META"}).get("Item")
+            if not meta: return _resp(404, {"error": "plan not found"})
+            _cat = meta.get("category")
+            _mvmap = {"swim": "Swim", "bike": "Bike", "row": "Row", "brick": "Brick", "strength": "Strength", "conditioning": "Conditioning"}
+            def _rp_refs(pl):
+                return sorted({str((p.get("intensity") or {}).get("benchmarkRef"))
+                               for p in (pl or []) if isinstance(p, dict) and p.get("intensity")})
+            def _rp_row(row):
+                raw = str(row.get("rawText") or "")
+                if not raw.strip(): return None
+                st, bench = stype_bench(raw)
+                pres = parse_cell_multi(raw, _cat)
+                _mv = _mvmap.get(row.get("sessionType"))
+                if _mv:
+                    for _pp in (pres or []):
+                        if isinstance(_pp, dict) and _pp.get("movement") in (None, "Run"): _pp["movement"] = _mv
+                rb, ra = _rp_refs(row.get("prescriptions")), _rp_refs(pres)
+                if bench not in TT_DISTANCE_M: bench = None   # v64.9.1: never stamp an unknown ref ("4 mile tt")
+                bb, ba = row.get("establishesBenchmark"), (bench or row.get("establishesBenchmark"))
+                changed = rb != ra or bb != ba
+                if not changed and not _all: return None
+                sets, vals = ["prescriptions = :p", "reparsedAt = :ra"], {":p": pres, ":ra": _now_iso() if "_now_iso" in globals() else __import__("datetime").datetime.utcnow().isoformat() + "Z"}
+                if bench and bb != bench:
+                    sets += ["establishesBenchmark = :eb", "sessionType = :st"]; vals[":eb"] = bench; vals[":st"] = "timeTrial"
+                return {"PK": row["PK"], "SK": row["SK"], "weekNumber": row.get("weekNumber"), "dayOffset": row.get("dayOffset"),
+                        "date": row["SK"].split("#")[1] if row["SK"].startswith("SCHED#") else None,
+                        "refsBefore": rb, "refsAfter": ra, "benchBefore": bb, "benchAfter": ba, "changed": changed,
+                        "_sets": sets, "_vals": vals}
+            rows = []
+            kw = dict(KeyConditionExpression=Key("PK").eq(f"PLAN#{pid}") & Key("SK").begins_with("SESSION#"))
+            while True:
+                r = TABLE.query(**kw); rows += r.get("Items", [])
+                if not r.get("LastEvaluatedKey"): break
+                kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+            sched = []
+            if _incl:
+                _today = __import__("datetime").date.today().isoformat()
+                kw = dict(FilterExpression=Attr("SK").begins_with("SCHED#") & Attr("planId").eq(pid))
+                while True:
+                    r = TABLE.scan(**kw)
+                    sched += [x for x in r.get("Items", []) if x["SK"].split("#")[1] > _today and not x.get("loggedAt")]
+                    if not r.get("LastEvaluatedKey"): break
+                    kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+            out = {"planId": pid, "title": meta.get("title"), "apply": _apply, "sessionsScanned": len(rows),
+                   "schedScanned": len(sched), "changes": [], "written": 0}
+            for row in rows + sched:
+                ch = _rp_row(row)
+                if not ch: continue
+                if _apply:
+                    TABLE.update_item(Key={"PK": ch["PK"], "SK": ch["SK"]},
+                                      UpdateExpression="SET " + ", ".join(ch["_sets"]),
+                                      ExpressionAttributeValues=ch["_vals"])
+                    out["written"] += 1
+                ch.pop("_sets"); ch.pop("_vals"); ch.pop("PK")
+                if ch["changed"]: out["changes"].append(ch)
+            out["changed"] = len(out["changes"])
+            return _resp(200, out)
         if rk == "POST /coach/plans/session/update":  # v51-plan-edit
             b = _body(event)
             pid = b.get("planId"); psk = b.get("sessionSK")
