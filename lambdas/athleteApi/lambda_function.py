@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.9.1 = pace on interval lines ("6x2 min @ 5k TT pace"), %-ranges take the low end, effort-only "@ 90%" stores no ref; reparse only stamps known time trials.
+"""GET FIT API v64.9.2 = hotfix: reparse route no longer shadows _today() (every route calling _today() returned 500 since v64.9).
+GET FIT API v64.9.1 = pace on interval lines ("6x2 min @ 5k TT pace"), %-ranges take the low end, effort-only "@ 90%" stores no ref; reparse only stamps known time trials.
 GET FIT API v64.9 = benchmark refs survive trailing notes ("5k TT - begin taper"); a time-trial line inside a bigger cell sets establishesBenchmark; POST /coach/plans/reparse re-runs the parser over a plan.
 GET FIT API v64.8 = /me/schedule sends planWeeks (total weeks in the plan) and titles time-trial sessions "Today's Time Trial".
 GET FIT API v64.7 = /me/schedule marks benchmark-setting sessions (establishesBenchmark); one BENCH row per time trial across nearby dates; deleting a time trial removes the server copy too.
@@ -2181,11 +2182,11 @@ def lambda_handler(event, context):
                 kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
             sched = []
             if _incl:
-                _today = __import__("datetime").date.today().isoformat()
+                _rp_today = _today().isoformat()   # v64.9.2: was `_today = ...`, which shadowed the function for the whole handler
                 kw = dict(FilterExpression=Attr("SK").begins_with("SCHED#") & Attr("planId").eq(pid))
                 while True:
                     r = TABLE.scan(**kw)
-                    sched += [x for x in r.get("Items", []) if x["SK"].split("#")[1] > _today and not x.get("loggedAt")]
+                    sched += [x for x in r.get("Items", []) if x["SK"].split("#")[1] > _rp_today and not x.get("loggedAt")]
                     if not r.get("LastEvaluatedKey"): break
                     kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
             out = {"planId": pid, "title": meta.get("title"), "apply": _apply, "sessionsScanned": len(rows),
