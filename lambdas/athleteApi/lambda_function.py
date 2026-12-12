@@ -1,6 +1,8 @@
 import numbers
 import datetime
-"""GET FIT API v64.9.2 = hotfix: reparse route no longer shadows _today() (every route calling _today() returned 500 since v64.9).
+"""GET FIT API v64.10.1 = bare run refs ("@ 90% of 10k", "of half marathon") resolve server-side like they do in the app.
+GET FIT API v64.10 = swim time-trial refs ("400 TT pace" -> 400y Swim); only catalog benchmarks are stored as refs; ":20 rest"; reparse retype:true re-derives sessionType/title from the TYPE keyword.
+GET FIT API v64.9.2 = hotfix: reparse route no longer shadows _today() (every route calling _today() returned 500 since v64.9).
 GET FIT API v64.9.1 = pace on interval lines ("6x2 min @ 5k TT pace"), %-ranges take the low end, effort-only "@ 90%" stores no ref; reparse only stamps known time trials.
 GET FIT API v64.9 = benchmark refs survive trailing notes ("5k TT - begin taper"); a time-trial line inside a bigger cell sets establishesBenchmark; POST /coach/plans/reparse re-runs the parser over a plan.
 GET FIT API v64.8 = /me/schedule sends planWeeks (total weeks in the plan) and titles time-trial sessions "Today's Time Trial".
@@ -124,26 +126,37 @@ BENCH_MAP = {"5k tt":"5K Time Trial","5k time trial":"5K Time Trial","10k tt":"1
              "1 mile tt":"1 Mile","mile tt":"1 Mile","1/2 marathon tt":"Half Marathon",
              "half marathon tt":"Half Marathon","1/2 marathon":"Half Marathon",
              "10m tt":"10 Mile","10 mile tt":"10 Mile"}
+for _d in ("400", "500", "1000"):   # v64.10: swim time trials -> the catalog's yard benchmarks
+    for _u in ("", "m", "y", " m", " y"):
+        BENCH_MAP[f"{_d}{_u} tt"] = f"{_d}y Swim"
+        BENCH_MAP[f"{_d}{_u} time trial"] = f"{_d}y Swim"
+BENCH_MAP.update({"5k": "5K Time Trial", "10k": "10K", "1 mile": "1 Mile", "mile": "1 Mile",   # v64.10.1: bare refs, as the app accepts
+                  "half marathon": "Half Marathon", "half": "Half Marathon", "10 mile": "10 Mile", "10m": "10 Mile"})
+_CATALOG_REFS = set(BENCH_MAP.values())
+def _is_catalog_ref(ref):
+    """v64.10: a ref the app can resolve — run TT names, '<lift> 1RM', '<n>y Swim'."""
+    r = (ref or "").strip()
+    return bool(r) and (r in _CATALOG_REFS or r.lower().endswith(" 1rm") or r.lower().endswith(" swim"))
 _REF_TAIL = re.compile(r"\s*(?:[-\u2013\u2014]\s|;|\bthen\b|\brest\b|\bw/|\bwith\b|\d+\s*(?:sec|secs|min|mins|s)\b).*$", re.I | re.S)   # v64.9.1
 _TT_LINE_RE = re.compile(r"(?<!of\s)\b(" + "|".join(sorted((re.escape(k) for k in BENCH_MAP
                          if k.endswith("tt") or "time trial" in k), key=len, reverse=True)) + r")\b")   # v64.9
 def norm_ref(r):
     r = _REF_TAIL.sub("", r.strip()).strip()   # v64.9: "5k TT - begin taper" -> "5k TT"
     return BENCH_MAP.get(r.lower(), r)
-_PCT_RE = re.compile(r"@\s*(\d+)(?:\s*[-\u2013]\s*\d+)?\s*%\s*(?:of\s*)?([^,\n(]*)", re.I)   # v64.9.1
-_PACE_RE = re.compile(r"@\s*([^,\n(]+?)\s+pace\b", re.I)                                          # v64.9.1
+_PCT_RE = re.compile(r"@\s*(\d+)(?:\s*[-\u2013]\s*\d+)?\s*%\s*(?:of\s*)?([^,\n(\u00b7|]*)", re.I)   # v64.10: also stops at "·" / "|"
+_PACE_RE = re.compile(r"@\s*([^,\n(\u00b7|]+?)\s+pace\b", re.I)
 def _pct_intensity(text):
     """v64.9.1: '@ 75% of 5k TT' | '@ 78-80% of 5k TT' (low end) | '@ 5k TT pace' -> intensity dict, else None.
     '@ 68%' / '@ 90% then ...' with no benchmark after it -> None (the app derives lift % from the movement's 1RM)."""
     m = _PCT_RE.search(text)
     if m:
         ref = norm_ref(m.group(2))
-        return {"kind": "percentBenchmark", "value": Decimal(m.group(1)), "benchmarkRef": ref} if ref else None
+        return {"kind": "percentBenchmark", "value": Decimal(m.group(1)), "benchmarkRef": ref} if _is_catalog_ref(ref) else None
     m = _PACE_RE.search(text)
     if m:
         ref = norm_ref(m.group(1))
-        return {"kind": "percentBenchmark", "value": Decimal(100), "benchmarkRef": ref} if ref else None
-    return None
+        return {"kind": "percentBenchmark", "value": Decimal(100), "benchmarkRef": ref} if _is_catalog_ref(ref) else None
+    return None   # v64.10: a ref the app cannot resolve is not stored at all
 def wd_cell(c):
     cl = c.strip().lower()
     for i, w in enumerate(WEEKDAYS):
@@ -208,7 +221,10 @@ def _rest_seconds(low):
     m = re.search(r"(\d+)\s*(min(?:ute)?s?|sec(?:ond)?s?|s)\s*(?:of\s*)?rest\b", low)
     if not m:
         m = re.search(r"(?:rest|with|w/)\s*:?\s*(\d+)\s*(min(?:ute)?s?|sec(?:ond)?s?|s)\b", low)
-    if not m: return None
+    if not m:
+        m2 = re.search(r"(?:@\s*)?:(\d{2})\s*rest\b|\brest\s*@?\s*:(\d{2})\b", low)   # v64.10: swim ":20 rest"
+        if m2: return int(m2.group(1) or m2.group(2))
+        return None
     return int(m.group(1)) * (60 if m.group(2).startswith("min") else 1)
 
 def _lift_line(line):
@@ -2146,6 +2162,14 @@ def lambda_handler(event, context):
             pid = b.get("planId")
             if not pid: return _resp(400, {"error": "planId required"})
             _apply = bool(b.get("apply")); _incl = bool(b.get("includeSchedule")); _all = bool(b.get("rewriteAll"))
+            _retype = bool(b.get("retype"))   # v64.10
+            def _rp_keyword_type(raw):
+                _first = str(raw).strip().split("\n", 1)[0].lower()
+                _km = _TYPE_RE.match(_first)
+                if not _km: return None
+                for _k, _st in _TYPE_KEYWORDS:
+                    if _km.group(1).lower() == _k: return None if _st == "run" else _st
+                return None
             meta = TABLE.get_item(Key={"PK": f"PLAN#{pid}", "SK": "META"}).get("Item")
             if not meta: return _resp(404, {"error": "plan not found"})
             _cat = meta.get("category")
@@ -2158,21 +2182,29 @@ def lambda_handler(event, context):
                 if not raw.strip(): return None
                 st, bench = stype_bench(raw)
                 pres = parse_cell_multi(raw, _cat)
-                _mv = _mvmap.get(row.get("sessionType"))
+                _tb = row.get("sessionType"); _ta = _tb
+                if _retype and _tb != "timeTrial":
+                    _kt = _rp_keyword_type(raw)
+                    if _kt and _kt != _tb: _ta = _kt
+                _mv = _mvmap.get(_ta)
                 if _mv:
                     for _pp in (pres or []):
                         if isinstance(_pp, dict) and _pp.get("movement") in (None, "Run"): _pp["movement"] = _mv
                 rb, ra = _rp_refs(row.get("prescriptions")), _rp_refs(pres)
                 if bench not in TT_DISTANCE_M: bench = None   # v64.9.1: never stamp an unknown ref ("4 mile tt")
                 bb, ba = row.get("establishesBenchmark"), (bench or row.get("establishesBenchmark"))
-                changed = rb != ra or bb != ba
+                changed = rb != ra or bb != ba or _ta != _tb
                 if not changed and not _all: return None
                 sets, vals = ["prescriptions = :p", "reparsedAt = :ra"], {":p": pres, ":ra": _now_iso() if "_now_iso" in globals() else __import__("datetime").datetime.utcnow().isoformat() + "Z"}
                 if bench and bb != bench:
                     sets += ["establishesBenchmark = :eb", "sessionType = :st"]; vals[":eb"] = bench; vals[":st"] = "timeTrial"
+                elif _ta != _tb:   # v64.10 retype
+                    _ct = str(row.get("coachTitle") or ""); _lab = _ct.split(" \u00b7 ", 1)[1] if " \u00b7 " in _ct else ""
+                    sets += ["sessionType = :st", "title = :t"]; vals[":st"] = _ta; vals[":t"] = athlete_title(_cat, _lab, _ta, raw)
                 return {"PK": row["PK"], "SK": row["SK"], "weekNumber": row.get("weekNumber"), "dayOffset": row.get("dayOffset"),
                         "date": row["SK"].split("#")[1] if row["SK"].startswith("SCHED#") else None,
-                        "refsBefore": rb, "refsAfter": ra, "benchBefore": bb, "benchAfter": ba, "changed": changed,
+                        "refsBefore": rb, "refsAfter": ra, "benchBefore": bb, "benchAfter": ba,
+                        "typeBefore": _tb, "typeAfter": _ta, "changed": changed,
                         "_sets": sets, "_vals": vals}
             rows = []
             kw = dict(KeyConditionExpression=Key("PK").eq(f"PLAN#{pid}") & Key("SK").begins_with("SESSION#"))
