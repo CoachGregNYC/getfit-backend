@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.10.2 = a run cell mentioning "benchmark" (or "impressive") is no longer typed strength.
+"""GET FIT API v65.0 = billing: CONFIG/BILLING mode switch, PROFILE.billingExempt, ENT# entitlements from Apple-verified StoreKit transactions (POST /me/iap) and App Store Server Notifications (POST /apple/notifications, public), GET /me/billing, 402 gate on self-serve enroll, coach billing routes.
+GET FIT API v64.10.2 = a run cell mentioning "benchmark" (or "impressive") is no longer typed strength.
 GET FIT API v64.10.1 = bare run refs ("@ 90% of 10k", "of half marathon") resolve server-side like they do in the app.
 GET FIT API v64.10 = swim time-trial refs ("400 TT pace" -> 400y Swim); only catalog benchmarks are stored as refs; ":20 rest"; reparse retype:true re-derives sessionType/title from the TYPE keyword.
 GET FIT API v64.9.2 = hotfix: reparse route no longer shadows _today() (every route calling _today() returned 500 since v64.9).
@@ -1073,6 +1074,142 @@ def _tt_benchmark(user_sub, session_sk, b):
         print(f"[v64.5] time-trial benchmark failed (non-fatal): {e}")
         return None
 
+
+# ---------- v65 billing ----------
+BUNDLE_ID = os.environ.get("APP_BUNDLE_ID", "com.gregnieratka.GET-FIT")
+APP_APPLE_ID = int(os.environ.get("APP_APPLE_ID", "6794333721"))
+_ASL_OK = False
+try:
+    from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
+    from appstoreserverlibrary.models.Environment import Environment as _ASLEnv
+    _ASL_OK = True
+    print("asl: ok")
+except Exception as _asl_e:   # layer missing: billing routes answer 503, everything else unaffected
+    print(f"asl: import failed: {_asl_e}")
+
+def _enum(x): return getattr(x, "value", x)
+def _now_ms(): return int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+def _iso_now(): return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _ms_iso(ms):
+    try: return datetime.datetime.fromtimestamp(int(ms) / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception: return None
+
+_ROOTS = None
+def _apple_roots():
+    global _ROOTS
+    if _ROOTS is None:
+        _ROOTS = []
+        d = "/opt/apple-roots"
+        if os.path.isdir(d):
+            for fn in sorted(os.listdir(d)):
+                if fn.endswith(".cer"):
+                    with open(os.path.join(d, fn), "rb") as fh: _ROOTS.append(fh.read())
+    return _ROOTS
+
+_VERIFIERS = {}
+def _verifier(env):
+    if env not in _VERIFIERS:
+        _e = {"Production": _ASLEnv.PRODUCTION, "Sandbox": _ASLEnv.SANDBOX}[env]
+        _VERIFIERS[env] = SignedDataVerifier(_apple_roots(), True, _e, BUNDLE_ID, APP_APPLE_ID)
+    return _VERIFIERS[env]
+
+def _asl_verify(jws, kind):
+    """Verify an Apple-signed JWS (StoreKit transaction or notification payload). Returns (decoded, env) or (None, reason)."""
+    if not _ASL_OK: return None, "verifier unavailable"
+    last = None
+    for env in ("Production", "Sandbox"):
+        try:
+            v = _verifier(env)
+            out = v.verify_and_decode_signed_transaction(jws) if kind == "transaction" else v.verify_and_decode_notification(jws)
+            return out, env
+        except Exception as e:
+            last = e
+    print(f"asl verify failed ({kind}): {type(last).__name__}: {last}")
+    return None, "bad signature"
+
+def _billing_mode():
+    try:
+        it = TABLE.get_item(Key={"PK": "CONFIG", "SK": "BILLING"}).get("Item") or {}
+        return "paid" if it.get("mode") == "paid" else "free"
+    except Exception as e:
+        print(f"billing mode read failed, assuming free: {e}"); return "free"
+
+def _ent_clean(e):
+    return {k: e.get(k) for k in ("productId", "status", "expiresAt", "expiresAtMs", "environment", "source", "updatedAt", "originalTransactionId", "transactionId") if k in e}
+
+def _entitlements(sub):
+    r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("ENT#"))
+    out = []
+    for e in r.get("Items", []):
+        if e.get("status") == "active" and int(e.get("expiresAtMs") or 0) <= _now_ms():
+            e["status"] = "expired"   # lazily expired; the row is corrected on the next Apple event
+        out.append(e)
+    return out
+
+def _active_entitlement(sub, product_id):
+    e = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": f"ENT#{product_id}"}).get("Item")
+    return e if e and e.get("status") == "active" and int(e.get("expiresAtMs") or 0) > _now_ms() else None
+
+def _ent_from_txn(sub, t, source):
+    """Upsert the entitlement row from a verified JWSTransactionDecodedPayload. Returns the row."""
+    exp = int(t.expiresDate or 0); revoked = bool(t.revocationDate)
+    status = "revoked" if revoked else ("active" if exp > _now_ms() else "expired")
+    key = {"PK": f"USER#{sub}", "SK": f"ENT#{t.productId}"}
+    prev = TABLE.get_item(Key=key).get("Item") or {}
+    if prev and not revoked and int(prev.get("expiresAtMs") or 0) > exp and prev.get("status") == "active":
+        return prev   # an older transaction arrived late; keep the newer entitlement
+    item = {**key, "itemType": "entitlement", "productId": t.productId, "status": status,
+            "originalTransactionId": str(t.originalTransactionId), "transactionId": str(t.transactionId),
+            "expiresAtMs": exp, "expiresAt": _ms_iso(exp), "purchasedAt": _ms_iso(t.purchaseDate),
+            "environment": _enum(t.environment), "source": source, "updatedAt": _iso_now(),
+            "firstSeenAt": prev.get("firstSeenAt") or _iso_now(),
+            "GSI1PK": f"OTX#{t.originalTransactionId}", "GSI1SK": f"USER#{sub}"}
+    if revoked: item["revokedAt"] = _ms_iso(t.revocationDate)
+    if getattr(t, "appAccountToken", None): item["appAccountToken"] = str(t.appAccountToken)
+    TABLE.put_item(Item=item)
+    return item
+
+def _user_by_otx(otx):
+    r = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"OTX#{otx}"))
+    for it in r.get("Items", []):
+        if str(it.get("PK", "")).startswith("USER#"): return it["PK"][5:]
+    return None
+
+def _end_enrollments_for_product(sub, product_id, reason):
+    """End the athlete's active enrollments on plans sold under product_id; drop their future unlogged sessions."""
+    today = _today().isoformat(); n = 0
+    r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("ENROLLMENT#"))
+    for e in r.get("Items", []):
+        if e.get("status") not in (None, "active"): continue
+        meta = TABLE.get_item(Key={"PK": f"PLAN#{e.get('planId')}", "SK": "META"}).get("Item") or {}
+        if meta.get("productId") != product_id and e.get("productId") != product_id: continue
+        eid = e["SK"].split("#", 1)[1]
+        TABLE.update_item(Key={"PK": e["PK"], "SK": e["SK"]}, UpdateExpression="SET #s = :s, endedAt = :t, endedReason = :r",
+                          ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": "ended", ":t": _iso_now(), ":r": reason})
+        try:
+            TABLE.update_item(Key={"PK": e["PK"], "SK": f"SUB#{e.get('planId')}"}, UpdateExpression="SET #s = :s, autoRenew = :f, endedReason = :r",
+                              ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": "ended", ":f": False, ":r": reason})
+        except Exception as ex: print(f"sub row update skipped: {ex}")
+        sr = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("SCHED#"))
+        for s in sr.get("Items", []):
+            if s.get("enrollmentId") != eid: continue
+            if s["SK"].split("#")[1] <= today: continue
+            if s.get("logStatus") in ("complete", "missed") or s.get("logPieceResults") or s.get("photoKeys") or int(s.get("commentCount") or 0): continue
+            TABLE.delete_item(Key={"PK": s["PK"], "SK": s["SK"]})
+        n += 1
+    return n
+
+def _billing_gate(sub, plan_id):
+    """None when the athlete may enroll; otherwise a 402 response."""
+    if _billing_mode() != "paid" or not plan_id: return None
+    meta = TABLE.get_item(Key={"PK": f"PLAN#{plan_id}", "SK": "META"}).get("Item") or {}
+    pid = meta.get("productId")
+    if not pid or meta.get("accessModel") == "free": return None
+    prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
+    if prof.get("billingExempt"): return None
+    if _active_entitlement(sub, pid): return None
+    return _resp(402, {"error": "subscription required", "planId": plan_id, "productId": pid, "priceMonthly": meta.get("priceMonthly")})
+
 def lambda_handler(event, context):
     if isinstance(event, dict) and event.get("task") == "deliverWeeks":
         return _resp(200, sweep_deliveries())
@@ -1080,6 +1217,33 @@ def lambda_handler(event, context):
         return _resp(200, notification_sweep())
     rk = event.get("routeKey", "")
     try:
+        if rk == "POST /apple/notifications":   # v65 PUBLIC: App Store Server Notifications V2; Apple's signature is the auth
+            b = _body(event); sp = b.get("signedPayload")
+            if not sp: return _resp(400, {"error": "signedPayload required"})
+            if not _ASL_OK: return _resp(503, {"error": "verifier unavailable"})
+            payload, env = _asl_verify(sp, "notification")
+            if payload is None:
+                print("ERROR: apple notification rejected (signature)"); return _resp(401, {"error": "bad signature"})
+            ntype = str(_enum(payload.notificationType) or ""); stype = str(_enum(getattr(payload, "subtype", None)) or "")
+            data = getattr(payload, "data", None)
+            log = {"PK": "ASN", "SK": f"{_iso_now()}#{uuid.uuid4().hex[:8]}", "itemType": "asn", "type": ntype, "subtype": stype,
+                   "environment": env, "notificationUUID": str(getattr(payload, "notificationUUID", "") or "")}
+            if data is not None and getattr(data, "signedTransactionInfo", None):
+                txn = _verifier(env).verify_and_decode_signed_transaction(data.signedTransactionInfo)
+                otx = str(txn.originalTransactionId)
+                user = str(getattr(txn, "appAccountToken", "") or "").lower() or None
+                if user and not TABLE.get_item(Key={"PK": f"USER#{user}", "SK": "PROFILE"}).get("Item"): user = None
+                user = user or _user_by_otx(otx)
+                log.update({"productId": txn.productId, "originalTransactionId": otx, "user": user})
+                if user:
+                    ent = _ent_from_txn(user, txn, source=f"asn:{ntype}")
+                    log["status"] = ent.get("status")
+                    if ent.get("status") in ("expired", "revoked"):
+                        log["enrollmentsEnded"] = _end_enrollments_for_product(user, txn.productId, "subscription-lapsed")
+                else:
+                    print(f"apple notification {ntype}: no user for otx {otx} (product {txn.productId})")
+            TABLE.put_item(Item=log)
+            return _resp(200, {"ok": True})
         if rk == "POST /devices":
             b = _body(event)
             _arn = PLATFORM_ARN_PROD if b.get("apnsEnv") == "production" else PLATFORM_ARN
@@ -1186,6 +1350,8 @@ def lambda_handler(event, context):
 
         if rk == "POST /subscriptions":
             b = _body(event)
+            _gate = _billing_gate(sub, b.get("planId"))   # v65
+            if _gate: return _gate
             start_str = b.get("startDate")
             if b.get("raceDate") and not start_str:
                 start_str, rerr = _race_start(b["planId"], b["raceDate"], b.get("chosenWeekdays"))
@@ -1194,6 +1360,22 @@ def lambda_handler(event, context):
                                            race_date=b.get("raceDate"), race_name=b.get("raceName"), txn_id=b.get("transactionId"), product_id=b.get("productId"))
             if not err and b.get("raceDate"): out["computedStart"] = start_str
             return _resp(400, {"error": err}) if err else _resp(200, out)
+        if rk == "GET /me/billing":   # v65
+            prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
+            return _resp(200, {"mode": _billing_mode(), "exempt": bool(prof.get("billingExempt")),
+                               "entitlements": [_ent_clean(e) for e in _entitlements(sub)], "serverTime": _iso_now(),
+                               "verifier": "ok" if _ASL_OK else "unavailable"})
+        if rk == "POST /me/iap":   # v65: StoreKit 2 signed transaction (purchase or restore) -> entitlement
+            b = _body(event); jws = b.get("signedTransaction")
+            if not jws: return _resp(400, {"error": "signedTransaction required"})
+            if not _ASL_OK: return _resp(503, {"error": "verifier unavailable"})
+            txn, env = _asl_verify(jws, "transaction")
+            if txn is None: return _resp(401, {"error": "transaction failed verification"})
+            tok = str(getattr(txn, "appAccountToken", "") or "").lower()
+            if tok and tok != str(sub).lower():
+                print(f"ERROR: iap appAccountToken {tok} != caller {sub}"); return _resp(409, {"error": "purchase belongs to a different GET FIT account"})
+            ent = _ent_from_txn(sub, txn, source=f"app:{env.lower()}")
+            return _resp(200, {"entitlement": _ent_clean(ent), "mode": _billing_mode()})
         if rk == "GET /me/subscriptions":
             r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
                             Key("SK").begins_with("SUB#"))
@@ -1258,6 +1440,8 @@ def lambda_handler(event, context):
             return _resp(200, {"ok": True, "linked": True})
         if rk == "POST /enrollments":
             b = _body(event)
+            _gate = _billing_gate(sub, b.get("planId"))   # v65
+            if _gate: return _gate
             start_str = b.get("startDate")
             if b.get("raceDate") and not start_str:
                 start_str, rerr = _race_start(b["planId"], b["raceDate"], b.get("chosenWeekdays"))
@@ -2073,6 +2257,35 @@ def lambda_handler(event, context):
                     "whoopConnectedAt": _link_ts(whoop_row)})
             out.sort(key=lambda x: x["createdAt"], reverse=True)
             return _resp(200, {"athletes": out})
+        if rk == "GET /coach/billing":   # v65
+            if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+            ents, kw = [], {"FilterExpression": Attr("itemType").eq("entitlement")}
+            while True:
+                r = TABLE.scan(**kw); ents += r.get("Items", [])
+                if not r.get("LastEvaluatedKey"): break
+                kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+            ex, kw = [], {"FilterExpression": Attr("SK").eq("PROFILE") & Attr("billingExempt").eq(True), "ProjectionExpression": "PK, #n, username", "ExpressionAttributeNames": {"#n": "name"}}
+            while True:
+                r = TABLE.scan(**kw); ex += r.get("Items", [])
+                if not r.get("LastEvaluatedKey"): break
+                kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+            cfg = TABLE.get_item(Key={"PK": "CONFIG", "SK": "BILLING"}).get("Item") or {}
+            return _resp(200, {"mode": _billing_mode(), "config": cfg,
+                               "exempt": [{"sub": p["PK"][5:], "name": p.get("name"), "username": p.get("username")} for p in ex],
+                               "entitlements": [{"sub": e["PK"][5:], **_ent_clean(e)} for e in ents]})
+        if rk == "POST /coach/billing/mode":   # v65: {"mode": "paid" | "free"}
+            if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+            b = _body(event); mode = b.get("mode")
+            if mode not in ("paid", "free"): return _resp(400, {"error": "mode must be paid or free"})
+            TABLE.put_item(Item={"PK": "CONFIG", "SK": "BILLING", "itemType": "config", "mode": mode, "updatedAt": _iso_now(), "updatedBy": sub})
+            return _resp(200, {"ok": True, "mode": mode})
+        if rk == "POST /coach/athletes/billing-exempt":   # v65: {"athleteSub": "...", "exempt": true|false}
+            if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+            b = _body(event); asub = b.get("athleteSub")
+            if not asub: return _resp(400, {"error": "athleteSub required"})
+            TABLE.update_item(Key={"PK": f"USER#{asub}", "SK": "PROFILE"}, UpdateExpression="SET billingExempt = :e, billingExemptAt = :t, billingExemptBy = :b",
+                              ExpressionAttributeValues={":e": bool(b.get("exempt", True)), ":t": _iso_now(), ":b": sub})
+            return _resp(200, {"ok": True, "athleteSub": asub, "exempt": bool(b.get("exempt", True))})
         if rk == "POST /coach/subscriptions/grant":
             b = _body(event)
             out, err = create_subscription(b["athleteSub"], b["planId"], b["startDate"],
