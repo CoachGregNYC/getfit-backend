@@ -256,7 +256,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.4.7</div>
+    <div>v5.4.8</div>
   </div>
 </aside>
 <div class="main">
@@ -1689,7 +1689,8 @@ function toggleGroup(g,forceOpen){
 /* ---- v4.1.0 Admin: Members + Builds ---- */
 // Release ledger — one line per build. Keep newest first. status: dev | live | old | rej
 const RELEASES=[
-  {store:"1.5.1",build:"1.5.1 (26)",released:"2026-12-07",status:"live",what:"Time trials save their benchmark automatically: Finish Time log, Strava results scaled to the exact distance, a saved-benchmark confirmation, and paces update on their own; server benchmarks download on every sync; TIME TRIAL chip; true plan length in Week N of M; benchmarks upload once with the right source; notification prompt now reaches athletes who were already signed in, with a retry for device registration"},
+  {store:"1.5.2",build:"1.5.2 (27)",released:"2026-12-12",status:"live",what:"Schedule refresh never fails silently: a small notice with Retry and Last updated on Today, Calendar, the session screen and the log form; the schedule refreshes when a session is opened; automatic retry while the app is open; 15-second timeout on the schedule request; Last synced only updates after a real success"},
+  {store:"1.5.1",build:"1.5.1 (26)",released:"2026-12-07",status:"old",what:"Time trials save their benchmark automatically: Finish Time log, Strava results scaled to the exact distance, a saved-benchmark confirmation, and paces update on their own; server benchmarks download on every sync; TIME TRIAL chip; true plan length in Week N of M; benchmarks upload once with the right source; notification prompt now reaches athletes who were already signed in, with a retry for device registration"},
   {store:"1.5",build:"1.5 (25)",released:"2026-12-06",status:"old",what:"Edit training days after enrolling; race countdown (Calendar + Today, flag on race day); birthday (Me row, one-time ask, greeting); Strava health line + details; Sunday delivery copy; pace labels follow distance unit; Bodyweight benchmark; one-time floating plans pick days; day picker sized from sessions/week; sync plan category from catalog"},
   {store:"1.4.1",build:"1.4.1 (24)",released:"2026-12-05",status:"old",what:"Per-movement units (lb/kg per lift, m/km/yd/mi per session; global toggle removed); Wendler days log every set with working weights; tappable 1RM hint; no race toggle on strength plans; decimal weights save"},
   {store:"1.4",build:"1.4 (23)",released:"2026-11-12",status:"old",what:"One row per set for lifts; marketplace sorted by shelf (Swim & Lift section); in-app update banner; clearer missing-benchmark hints; strength row layout fix on small screens"},

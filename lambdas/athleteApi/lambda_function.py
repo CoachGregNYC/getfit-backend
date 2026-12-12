@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v64.10.1 = bare run refs ("@ 90% of 10k", "of half marathon") resolve server-side like they do in the app.
+"""GET FIT API v64.10.2 = a run cell mentioning "benchmark" (or "impressive") is no longer typed strength.
+GET FIT API v64.10.1 = bare run refs ("@ 90% of 10k", "of half marathon") resolve server-side like they do in the app.
 GET FIT API v64.10 = swim time-trial refs ("400 TT pace" -> 400y Swim); only catalog benchmarks are stored as refs; ":20 rest"; reparse retype:true re-derives sessionType/title from the TYPE keyword.
 GET FIT API v64.9.2 = hotfix: reparse route no longer shadows _today() (every route calling _today() returned 500 since v64.9).
 GET FIT API v64.9.1 = pace on interval lines ("6x2 min @ 5k TT pace"), %-ranges take the low end, effort-only "@ 90%" stores no ref; reparse only stamps known time trials.
@@ -413,7 +414,7 @@ def stype_bench(text):
                     break          # fall through to tempo/strength heuristics
                 return st, None
     if "tempo" in t or re.search(r"\bmin\s+t\b|\bt\s*@", t): return "tempo", None
-    if re.search(r"squat|press|deadlift|bench", t): return "strength", None
+    if re.search(r"squat|deadlift|\bpress|bench(?!mark)", t): return "strength", None   # v64.10.2
     return "run", None
 def athlete_title(category, label, session_type, raw_text=""):
     """Athlete-facing name: no week numbers. Coach dashboard shows weekNumber separately."""
