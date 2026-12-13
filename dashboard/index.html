@@ -250,13 +250,14 @@ body.feed-mode .abar{display:flex}
     <div class="sgroup collapsed" id="groupAdm">
       <button class="sitem" id="siMembers" onclick="showAdmin('members')">Members</button>
       <button class="sitem" id="siBuilds" onclick="showAdmin('builds')">Builds</button>
+      <button class="sitem" id="siBilling" onclick="showAdmin('billing')">Billing</button>
     </div>
     <span class="caret" id="caretAth" style="display:none"></span>
   </nav>
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.4.8</div>
+    <div>v5.5.0</div>
   </div>
 </aside>
 <div class="main">
@@ -306,6 +307,18 @@ body.feed-mode .abar{display:flex}
         <th>Last active</th><th>Version</th><th>Device</th><th>Plans</th><th>Logged</th><th>Missed</th><th></th>
       </tr></thead><tbody id="admMembersBody"></tbody></table></div>
       <div id="admMembersMsg" class="muted"></div>
+    </div>
+    <div class="card" id="admBilling" style="display:none">
+      <div class="toolbar">
+        <div><h3>Billing</h3><div class="muted" style="font-size:13px">Store mode, who is exempt, and every App Store subscription the server has verified (athleteApi v65). In <b>free</b> mode nothing is charged and the flags are inert.</div></div>
+        <button class="ghost" onclick="loadBilling(true)">↻ Refresh</button>
+      </div>
+      <div id="billMode" class="row" style="gap:10px;align-items:center;margin:4px 0 12px;flex-wrap:wrap"></div>
+      <div class="admhead">Exempt athletes <span style="float:right;font-weight:400;opacity:.8">never see the paywall — coached athletes, friends, test accounts</span></div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>Username</th><th></th></tr></thead><tbody id="billExemptBody"></tbody></table></div>
+      <div class="admhead" style="margin-top:14px">Subscriptions <span style="float:right;font-weight:400;opacity:.8">from Apple-signed transactions and notifications</span></div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Athlete</th><th>Product</th><th>Status</th><th>Expires</th><th>Env</th><th>Source</th><th>Updated</th></tr></thead><tbody id="billEntBody"></tbody></table></div>
+      <div id="billMsg" class="muted" style="margin-top:6px"></div>
     </div>
     <div class="card" id="admBuilds">
       <div class="toolbar">
@@ -539,7 +552,7 @@ function show(v){
   navCal.classList.toggle("nav-on",v==="cal"||v==="ath");
   navProg.classList.toggle("nav-on",v==="prog");
   navAdmin.classList.toggle("nav-on",v==="admin");
-  if(v!=="admin"){siMembers.classList.remove("on");siBuilds.classList.remove("on");}
+  if(v!=="admin"){siMembers.classList.remove("on");siBuilds.classList.remove("on");siBilling.classList.remove("on");}
   if(v==="prog")renderLib();
 }
 async function loadPlans(){
@@ -1013,6 +1026,7 @@ function renderMiniProfile(){
     ["Birthday",birthdayRow(v)],   // v5.4 (athleteApi v64.0)
     ["App",appRow(v)],
     ["Groups",groupsEditor(v)],
+    ["Billing",billingRow(v)],   // v5.5 (athleteApi v65)
     ["Invite code",invHtml]];
   profCard.innerHTML=rows.map(r=>`<b>${r[0]}</b><span>${r[1]}</span>`).join("");
   profCard.className="prof";
@@ -1707,10 +1721,11 @@ let LEGOPEN=(function(){try{return localStorage.getItem("ledgerLegacy")==="1"}ca
 function toggleLegacy(){ LEGOPEN=!LEGOPEN; try{localStorage.setItem("ledgerLegacy",LEGOPEN?"1":"0")}catch(e){} if(ADMINROWS)renderAdmin(); }
 function showAdmin(tab){
   ADMINTAB=tab; show("admin"); toggleGroup("adm",true);
-  siMembers.classList.toggle("on",tab==="members"); siBuilds.classList.toggle("on",tab==="builds");
+  siMembers.classList.toggle("on",tab==="members"); siBuilds.classList.toggle("on",tab==="builds"); siBilling.classList.toggle("on",tab==="billing");
   admMembers.style.display=tab==="members"?"block":"none";
   admBuilds.style.display=tab==="builds"?"block":"none";
-  loadAdmin(false);
+  admBilling.style.display=tab==="billing"?"block":"none";
+  if(tab==="billing")loadBilling(false); else loadAdmin(false);
   window.scrollTo({top:0});
 }
 async function loadAdmin(force){
@@ -1779,6 +1794,55 @@ function renderAdmin(){
         <td class="muted">${esc(x.lastDeviceModel||"")}${x.lastOSVersion?` · ${esc(x.lastOSVersion)}`:""}</td>
         <td class="${_hot(x.lastSeenAt)?"seen-hot":"seen-cold"}">${_ago(x.lastSeenAt)}</td><td>${esc((x.createdAt||"").slice(0,10))}</td></tr>`).join("")
     }</tbody></table><div style="height:14px"></div>`;}).join("");
+}
+/* ---- v5.5: billing (athleteApi v65: GET /coach/billing, POST /coach/billing/mode, POST /coach/athletes/billing-exempt) ---- */
+let BILLING=null;
+async function loadBilling(force){
+  if(BILLING&&!force){renderBilling();return}
+  billMsg.textContent="Loading…";
+  const d=await api("/coach/billing");
+  if(d.error){billMsg.textContent=d.error;return}
+  BILLING=d; billMsg.textContent=""; renderBilling();
+  if(typeof renderMiniProfile==="function"&&document.body.classList.contains("athlete-mode"))renderMiniProfile();
+}
+function _who(sub){ const p=PROFS[sub]||ALLATH.find(x=>x.sub===sub)||{}; return esc(p.name||p.username||sub.slice(0,8)); }
+function renderBilling(){
+  const d=BILLING||{mode:"free",exempt:[],entitlements:[]};
+  const paid=d.mode==="paid";
+  billMode.innerHTML=`<span class="stat"><b>Store mode</b></span>
+    <span style="display:inline-block;padding:4px 14px;border-radius:999px;font-weight:700;font-size:13px;color:#fff;background:${paid?"#1B6B3A":"#6b7a90"}">${paid?"PAID — athletes without a subscription see the paywall":"FREE — everything enrolls without paying"}</span>
+    <button class="ghost" onclick='flipBilling("${paid?"free":"paid"}")'>${paid?"Switch to FREE":"Switch to PAID"}</button>
+    <span class="muted" style="font-size:12px">${d.config&&d.config.updatedAt?`last changed ${esc(d.config.updatedAt.slice(0,16).replace("T"," "))} UTC`:"never changed (default free)"}</span>
+    <span class="stat"><b>${(d.exempt||[]).length}</b>exempt</span><span class="stat"><b>${(d.entitlements||[]).filter(e=>e.status==="active").length}</b>active subs</span>`;
+  const ex=[...(d.exempt||[])].sort((a,b)=>(_who(a.sub)).localeCompare(_who(b.sub)));
+  billExemptBody.innerHTML=ex.length?ex.map(e=>`<tr><td>${_who(e.sub)}</td><td>${e.username&&e.username.startsWith("apple_")?'<span class="muted"> Apple ID</span>':esc(e.username||"")}</td>
+    <td><button class="ghost" style="padding:3px 10px" onclick='setExempt("${e.sub}",false)'>Remove</button></td></tr>`).join(""):'<tr><td colspan="3" class="muted">nobody exempt</td></tr>';
+  const st={active:'<span class="stx live">active</span>',expired:'<span class="stx old">expired</span>',revoked:'<span class="stx rej">revoked</span>'};
+  const en=[...(d.entitlements||[])].sort((a,b)=>(b.updatedAt||"").localeCompare(a.updatedAt||""));
+  billEntBody.innerHTML=en.length?en.map(e=>`<tr><td>${_who(e.sub)}</td><td><span class="code" style="font-size:12px">${esc(e.productId||"")}</span></td><td>${st[e.status]||esc(e.status||"")}</td>
+    <td>${esc((e.expiresAt||"").slice(0,10))}</td><td class="muted">${esc(e.environment||"")}</td><td class="muted">${esc(e.source||"")}</td><td class="muted">${esc((e.updatedAt||"").slice(0,16).replace("T"," "))}</td></tr>`).join(""):'<tr><td colspan="7" class="muted">no subscriptions yet</td></tr>';
+}
+async function flipBilling(mode){
+  const word=mode.toUpperCase();
+  const typed=prompt(`Switch the store to ${word}?\n\n${mode==="paid"?"Every athlete who is not exempt and has no App Store subscription will be blocked from starting a plan.":"Every plan enrolls without payment; existing subscriptions keep renewing at Apple."}\n\nType ${word} to confirm.`);
+  if(typed!==word)return;
+  billMsg.textContent="Switching…";
+  const d=await api("/coach/billing/mode",{method:"POST",body:JSON.stringify({mode})});
+  if(d.error){billMsg.textContent=d.error;return}
+  await loadBilling(true);
+}
+async function setExempt(sub,exempt){
+  const d=await api("/coach/athletes/billing-exempt",{method:"POST",body:JSON.stringify({athleteSub:sub,exempt})});
+  if(d.error){alert(d.error);return}
+  await loadBilling(true);
+}
+function billingRow(sub){
+  if(!BILLING){loadBilling(false);return '<span class="muted">loading…</span>';}
+  const ex=(BILLING.exempt||[]).some(e=>e.sub===sub);
+  const ents=(BILLING.entitlements||[]).filter(e=>e.sub===sub);
+  const act=ents.find(e=>e.status==="active");
+  const sub_=act?`<span class="stx live">subscribed</span> <span class="muted">${esc(act.productId)} · renews/ends ${esc((act.expiresAt||"").slice(0,10))}</span>`:(ents.length?`<span class="stx old">lapsed</span> <span class="muted">${esc(ents[0].productId)}</span>`:'<span class="muted">no subscription</span>');
+  return `${ex?'<span class="stx live">exempt</span> <span class="muted">never sees the paywall</span>':sub_} <button class="ghost" style="padding:2px 8px;margin-left:10px" onclick='setExempt("${sub}",${ex?"false":"true"}).then(renderMiniProfile)'>${ex?"Remove exemption":"Make exempt"}</button>`;
 }
 function renderSideAth(){   // v5.0.4: athlete list left the sidebar (tiles are the list)
   return;
@@ -1873,7 +1937,7 @@ function selPlan(pid){
   const price=(p.priceMonthly!==undefined&&p.priceMonthly!==null)?(Number(p.priceMonthly)>0?`$${p.priceMonthly}/mo`:"Free"):"";
   hero.innerHTML=`<div class="planhero"><div><h2>${esc(p.title)} <button class="heroedit" title="Rename" onclick='heroRename("${pid}")'>✏️</button></h2>
     <div class="pm">${p.durationWeeks} weeks · ${esc(p.category)} · ${p.isFloatingSchedule?"floating":"fixed"} schedule${price?" · "+price:""}</div></div>
-    <div class="row"><span class="pill">${u.assigned||0} assigned</span>
+    <div class="row">${p.productId?`<span class="pill" title="App Store product ID" style="font-family:ui-monospace,Menlo,monospace;font-weight:600">${esc(p.productId)}</span>`:""}<span class="pill">${u.assigned||0} assigned</span>
     <span class="pill pillbtn" onclick='heroPub("${pid}",${p.isPublished?"false":"true"})'>${p.isPublished?"Live ✓":"Draft — publish?"}</span>
     <span class="pill pillbtn" style="background:#FEE2E2;color:#991B1B" title="Delete this program" onclick='deletePlan("${pid}")'>🗑️ Delete</span></div></div>`;
   const _pe=document.getElementById("planEdit"); if(_pe)_pe.style.display="none";
