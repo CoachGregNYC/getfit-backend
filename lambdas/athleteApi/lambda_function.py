@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.0 = billing: CONFIG/BILLING mode switch, PROFILE.billingExempt, ENT# entitlements from Apple-verified StoreKit transactions (POST /me/iap) and App Store Server Notifications (POST /apple/notifications, public), GET /me/billing, 402 gate on self-serve enroll, coach billing routes.
+"""GET FIT API v65.1 = paid mode applies only to app builds >= CONFIG/BILLING.minPaidBuild (default 28); /coach/plans returns productId; unverifiable Apple notifications log WARN not ERROR.
+GET FIT API v65.0 = billing: CONFIG/BILLING mode switch, PROFILE.billingExempt, ENT# entitlements from Apple-verified StoreKit transactions (POST /me/iap) and App Store Server Notifications (POST /apple/notifications, public), GET /me/billing, 402 gate on self-serve enroll, coach billing routes.
 GET FIT API v64.10.2 = a run cell mentioning "benchmark" (or "impressive") is no longer typed strength.
 GET FIT API v64.10.1 = bare run refs ("@ 90% of 10k", "of half marathon") resolve server-side like they do in the app.
 GET FIT API v64.10 = swim time-trial refs ("400 TT pace" -> 400y Swim); only catalog benchmarks are stored as refs; ":20 rest"; reparse retype:true re-derives sessionType/title from the TYPE keyword.
@@ -1127,12 +1128,23 @@ def _asl_verify(jws, kind):
     print(f"asl verify failed ({kind}): {type(last).__name__}: {last}")
     return None, "bad signature"
 
-def _billing_mode():
+def _billing_config():
     try:
         it = TABLE.get_item(Key={"PK": "CONFIG", "SK": "BILLING"}).get("Item") or {}
-        return "paid" if it.get("mode") == "paid" else "free"
     except Exception as e:
-        print(f"billing mode read failed, assuming free: {e}"); return "free"
+        print(f"billing config read failed, assuming free: {e}"); it = {}
+    return {"mode": "paid" if it.get("mode") == "paid" else "free", "minPaidBuild": int(it.get("minPaidBuild") or 28), "config": it}
+def _billing_mode(): return _billing_config()["mode"]
+def _app_build(event):
+    try:
+        h = {str(k).lower(): v for k, v in ((event or {}).get("headers") or {}).items() if k}
+        return int(str(h.get("x-app-build") or "0").strip() or 0)
+    except Exception: return 0
+def _effective_mode(event):
+    """v65.1: paid only for builds that know how to pay. Unknown build (0) is treated as old."""
+    c = _billing_config()
+    if c["mode"] != "paid": return "free", c
+    return ("paid" if _app_build(event) >= c["minPaidBuild"] else "free"), c
 
 def _ent_clean(e):
     return {k: e.get(k) for k in ("productId", "status", "expiresAt", "expiresAtMs", "environment", "source", "updatedAt", "originalTransactionId", "transactionId") if k in e}
@@ -1199,9 +1211,9 @@ def _end_enrollments_for_product(sub, product_id, reason):
         n += 1
     return n
 
-def _billing_gate(sub, plan_id):
+def _billing_gate(sub, plan_id, event=None):
     """None when the athlete may enroll; otherwise a 402 response."""
-    if _billing_mode() != "paid" or not plan_id: return None
+    if _effective_mode(event)[0] != "paid" or not plan_id: return None
     meta = TABLE.get_item(Key={"PK": f"PLAN#{plan_id}", "SK": "META"}).get("Item") or {}
     pid = meta.get("productId")
     if not pid or meta.get("accessModel") == "free": return None
@@ -1223,7 +1235,7 @@ def lambda_handler(event, context):
             if not _ASL_OK: return _resp(503, {"error": "verifier unavailable"})
             payload, env = _asl_verify(sp, "notification")
             if payload is None:
-                print("ERROR: apple notification rejected (signature)"); return _resp(401, {"error": "bad signature"})
+                print("WARN: apple notification rejected (signature)"); return _resp(401, {"error": "bad signature"})
             ntype = str(_enum(payload.notificationType) or ""); stype = str(_enum(getattr(payload, "subtype", None)) or "")
             data = getattr(payload, "data", None)
             log = {"PK": "ASN", "SK": f"{_iso_now()}#{uuid.uuid4().hex[:8]}", "itemType": "asn", "type": ntype, "subtype": stype,
@@ -1350,7 +1362,7 @@ def lambda_handler(event, context):
 
         if rk == "POST /subscriptions":
             b = _body(event)
-            _gate = _billing_gate(sub, b.get("planId"))   # v65
+            _gate = _billing_gate(sub, b.get("planId"), event)   # v65.1: build-aware
             if _gate: return _gate
             start_str = b.get("startDate")
             if b.get("raceDate") and not start_str:
@@ -1362,7 +1374,9 @@ def lambda_handler(event, context):
             return _resp(400, {"error": err}) if err else _resp(200, out)
         if rk == "GET /me/billing":   # v65
             prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
-            return _resp(200, {"mode": _billing_mode(), "exempt": bool(prof.get("billingExempt")),
+            _em, _bc = _effective_mode(event)   # v65.1
+            return _resp(200, {"mode": _em, "storeMode": _bc["mode"], "minPaidBuild": _bc["minPaidBuild"], "appBuild": _app_build(event),
+                               "exempt": bool(prof.get("billingExempt")),
                                "entitlements": [_ent_clean(e) for e in _entitlements(sub)], "serverTime": _iso_now(),
                                "verifier": "ok" if _ASL_OK else "unavailable"})
         if rk == "POST /me/iap":   # v65: StoreKit 2 signed transaction (purchase or restore) -> entitlement
@@ -1440,7 +1454,7 @@ def lambda_handler(event, context):
             return _resp(200, {"ok": True, "linked": True})
         if rk == "POST /enrollments":
             b = _body(event)
-            _gate = _billing_gate(sub, b.get("planId"))   # v65
+            _gate = _billing_gate(sub, b.get("planId"), event)   # v65.1: build-aware
             if _gate: return _gate
             start_str = b.get("startDate")
             if b.get("raceDate") and not start_str:
@@ -2277,8 +2291,11 @@ def lambda_handler(event, context):
             if not _is_coach(event): return _resp(403, {"error": "coaches only"})
             b = _body(event); mode = b.get("mode")
             if mode not in ("paid", "free"): return _resp(400, {"error": "mode must be paid or free"})
-            TABLE.put_item(Item={"PK": "CONFIG", "SK": "BILLING", "itemType": "config", "mode": mode, "updatedAt": _iso_now(), "updatedBy": sub})
-            return _resp(200, {"ok": True, "mode": mode})
+            _cur = _billing_config()["config"]
+            try: _mpb = int(b.get("minPaidBuild") or _cur.get("minPaidBuild") or 28)
+            except (TypeError, ValueError): return _resp(400, {"error": "minPaidBuild must be an integer"})
+            TABLE.put_item(Item={"PK": "CONFIG", "SK": "BILLING", "itemType": "config", "mode": mode, "minPaidBuild": _mpb, "updatedAt": _iso_now(), "updatedBy": sub})
+            return _resp(200, {"ok": True, "mode": mode, "minPaidBuild": _mpb})
         if rk == "POST /coach/athletes/billing-exempt":   # v65: {"athleteSub": "...", "exempt": true|false}
             if not _is_coach(event): return _resp(403, {"error": "coaches only"})
             b = _body(event); asub = b.get("athleteSub")
@@ -2306,7 +2323,7 @@ def lambda_handler(event, context):
                 "isFloatingSchedule": p.get("isFloatingSchedule",False),
                 "isPublished": p.get("isPublished",False),
                 "accessModel": p.get("accessModel","oneTime"),
-                "priceMonthly": p.get("priceMonthly"),
+                "priceMonthly": p.get("priceMonthly"), "productId": p.get("productId"),   # v65.1
                 "author": p.get("author","")} for p in plans]})
         if rk == "POST /coach/plans/publish":
             b = _body(event)

@@ -1,4 +1,4 @@
-"""GET FIT public catalog v5: week-1 preview only - full text never leaves for weeks 2+."""
+"""GET FIT public catalog v6: the plan list carries productId (App Store product, athleteApi v65). v5: week-1 preview only - full text never leaves for weeks 2+."""
 import json
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -29,6 +29,7 @@ def list_plans():
               "isPublished": True, "author": it.get("author", ""),
               "accessModel": it.get("accessModel", "oneTime"),
               "priceMonthly": it.get("priceMonthly"),
+              "productId": it.get("productId"),
               "priceOneTime": it.get("priceOneTime"),
               "slotLabels": it.get("slotLabels"),
               "shelf": it.get("shelf")}
