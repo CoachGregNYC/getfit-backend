@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.1 = paid mode applies only to app builds >= CONFIG/BILLING.minPaidBuild (default 28); /coach/plans returns productId; unverifiable Apple notifications log WARN not ERROR.
+"""GET FIT API v65.2 = a new subscriber gets week 1 at once (delivery horizon = max(this Saturday, anchor+6d)); SUB.billingMode storekit when a transaction is attached.
+GET FIT API v65.1 = paid mode applies only to app builds >= CONFIG/BILLING.minPaidBuild (default 28); /coach/plans returns productId; unverifiable Apple notifications log WARN not ERROR.
 GET FIT API v65.0 = billing: CONFIG/BILLING mode switch, PROFILE.billingExempt, ENT# entitlements from Apple-verified StoreKit transactions (POST /me/iap) and App Store Server Notifications (POST /apple/notifications, public), GET /me/billing, 402 gate on self-serve enroll, coach billing routes.
 GET FIT API v64.10.2 = a run cell mentioning "benchmark" (or "impressive") is no longer typed strength.
 GET FIT API v64.10.1 = bare run refs ("@ 90% of 10k", "of half marathon") resolve server-side like they do in the app.
@@ -728,7 +729,7 @@ def create_subscription(user_sub, plan_id, start_str, chosen, coach_managed=Fals
     period_end = (_today() + datetime.timedelta(days=28)).isoformat()
     sub = {"PK": f"USER#{user_sub}", "SK": f"SUB#{plan_id}", "itemType": "SUB",
            "planId": plan_id, "planTitle": meta.get("title",""),
-           "status": "active", "autoRenew": True, "billingMode": "test",
+           "status": "active", "autoRenew": True, "billingMode": "storekit" if txn_id else "test",
            "startDate": start_str, "anchorDate": anchor.isoformat(),
            "chosenWeekdays": slots, "weeksDelivered": 0,
            "currentPeriodEnd": period_end, "enrollmentId": enroll_id,
@@ -760,17 +761,21 @@ def create_subscription(user_sub, plan_id, start_str, chosen, coach_managed=Fals
             "note": "test billing mode - StoreKit replaces this in Phase C"}, None
 
 
+def _delivery_target(anchor, today, total, has_race):
+    """v65.2: how many delivered-weeks should exist by today. Weeks whose Day 1 falls by this Saturday are due (the Sunday
+    cadence), and week 1 is always due as soon as the subscription exists, even if its Day 1 is next week."""
+    saturday = today + datetime.timedelta(days=(5 - today.weekday()) % 7)
+    horizon = max(saturday, anchor + datetime.timedelta(days=6))
+    target = ((horizon - anchor).days // 7) + 1
+    return min(target, total) if has_race else target
+
 def deliver_due_weeks(user_sub, sub):
     """Deliver plan-weeks whose week has arrived (through this Saturday). Returns sessions written."""
     meta, sessions = load_plan(sub["planId"])
     if not meta or not sessions: return 0
     total = max(int(s["weekNumber"]) for s in sessions)
-    today = _today()
-    saturday = today + datetime.timedelta(days=(5 - today.weekday()) % 7)
     anchor = datetime.date.fromisoformat(sub["anchorDate"])
-    if saturday < anchor: return 0
-    target = ((saturday - anchor).days // 7) + 1
-    if sub.get("raceDate"): target = min(target, total)
+    target = _delivery_target(anchor, _today(), total, bool(sub.get("raceDate")))
     done = int(sub.get("weeksDelivered", 0))
     n = target - done
     if n <= 0: return 0
