@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.2 = a new subscriber gets week 1 at once (delivery horizon = max(this Saturday, anchor+6d)); SUB.billingMode storekit when a transaction is attached.
+"""GET FIT API v65.3 = POST /me/plan-request (custom plan request: row + email to the coach, one per athlete per day), GET /coach/plan-requests; subscription currentPeriodEnd from the Apple entitlement when a transaction is attached.
+GET FIT API v65.2 = a new subscriber gets week 1 at once (delivery horizon = max(this Saturday, anchor+6d)); SUB.billingMode storekit when a transaction is attached.
 GET FIT API v65.1 = paid mode applies only to app builds >= CONFIG/BILLING.minPaidBuild (default 28); /coach/plans returns productId; unverifiable Apple notifications log WARN not ERROR.
 GET FIT API v65.0 = billing: CONFIG/BILLING mode switch, PROFILE.billingExempt, ENT# entitlements from Apple-verified StoreKit transactions (POST /me/iap) and App Store Server Notifications (POST /apple/notifications, public), GET /me/billing, 402 gate on self-serve enroll, coach billing routes.
 GET FIT API v64.10.2 = a run cell mentioning "benchmark" (or "impressive") is no longer typed strength.
@@ -727,6 +728,11 @@ def create_subscription(user_sub, plan_id, start_str, chosen, coach_managed=Fals
     anchor = _first_on_or_after(start, slots[0]) if (floating and slots) else start
     enroll_id = str(uuid.uuid4())
     period_end = (_today() + datetime.timedelta(days=28)).isoformat()
+    if txn_id and product_id:   # v65.3: Apple's renewal date, not a guess
+        try:
+            _ent = TABLE.get_item(Key={"PK": f"USER#{user_sub}", "SK": f"ENT#{product_id}"}).get("Item") or {}
+            if _ent.get("expiresAt"): period_end = str(_ent["expiresAt"])[:10]
+        except Exception as e: print(f"WARN: entitlement lookup for period end failed: {e}")
     sub = {"PK": f"USER#{user_sub}", "SK": f"SUB#{plan_id}", "itemType": "SUB",
            "planId": plan_id, "planTitle": meta.get("title",""),
            "status": "active", "autoRenew": True, "billingMode": "storekit" if txn_id else "test",
@@ -760,6 +766,23 @@ def create_subscription(user_sub, plan_id, start_str, chosen, coach_managed=Fals
             "currentPeriodEnd": period_end,
             "note": "test billing mode - StoreKit replaces this in Phase C"}, None
 
+
+PLAN_REQUEST_TO = "coachgreg@gregsendurancetraining.com"
+PLAN_REQUEST_FROM = "GET FIT <coach@gregsendurancetraining.com>"
+def _notify_plan_request(item):
+    """v65.3: email the coach a custom-plan request. Failure is logged, never raised."""
+    try:
+        import boto3 as _b3
+        who = item.get("athleteName") or item.get("username") or item["PK"].split("#", 1)[1]
+        subj = f"GET FIT custom plan request — {who} — {item.get('raceType')}"
+        body = (f"Athlete: {item.get('athleteName','')} ({item.get('username','')}, {item.get('email','')})\n"
+                f"Sub: {item['PK'].split('#',1)[1]}\nRace type: {item.get('raceType')}\nRace date: {item.get('raceDate') or 'none yet'}\n"
+                f"Sent: {item.get('createdAt')}\n\n{item.get('notes','')}\n")
+        _b3.client("ses", region_name="us-east-1").send_email(Source=PLAN_REQUEST_FROM, Destination={"ToAddresses": [PLAN_REQUEST_TO]},
+            Message={"Subject": {"Data": subj}, "Body": {"Text": {"Data": body}}},
+            ReplyToAddresses=[item["email"]] if item.get("email") else [])
+    except Exception as e:
+        print(f"WARN: plan request email failed: {e}")
 
 def _delivery_target(anchor, today, total, has_race):
     """v65.2: how many delivered-weeks should exist by today. Weeks whose Day 1 falls by this Saturday are due (the Sunday
@@ -1377,6 +1400,36 @@ def lambda_handler(event, context):
                                            race_date=b.get("raceDate"), race_name=b.get("raceName"), txn_id=b.get("transactionId"), product_id=b.get("productId"))
             if not err and b.get("raceDate"): out["computedStart"] = start_str
             return _resp(400, {"error": err}) if err else _resp(200, out)
+        if rk == "POST /me/plan-request":   # v65.3
+            b = _body(event)
+            rt = str(b.get("raceType") or "").strip().lower()
+            if rt not in ("run", "triathlon", "multisport", "strength", "other"): return _resp(400, {"error": "raceType must be run, triathlon, multisport, strength or other"})
+            notes = str(b.get("notes") or "").strip()
+            if len(notes) < 10: return _resp(400, {"error": "tell me a little more (10+ characters)"})
+            rd = b.get("raceDate") or None
+            if rd:
+                try: datetime.date.fromisoformat(str(rd)[:10]); rd = str(rd)[:10]
+                except ValueError: return _resp(400, {"error": "raceDate must be YYYY-MM-DD"})
+            today_iso = _today().isoformat()
+            dup = TABLE.query(KeyConditionExpression="PK = :p AND begins_with(SK, :s)",
+                              ExpressionAttributeValues={":p": f"USER#{sub}", ":s": f"REQ#{today_iso}"}, Limit=1)
+            if dup.get("Items"): return _resp(429, {"error": "one request per day"})
+            prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
+            rid = uuid.uuid4().hex[:8]; now = _iso_now()
+            item = {"PK": f"USER#{sub}", "SK": f"REQ#{today_iso}#{rid}", "itemType": "PLANREQ", "GSI1PK": "PLANREQ", "GSI1SK": now,
+                    "requestId": rid, "raceType": rt, "raceDate": rd, "notes": notes[:2000], "status": "new",
+                    "athleteName": prof.get("name", ""), "username": prof.get("username", ""), "email": prof.get("email", ""),
+                    "createdAt": now}
+            TABLE.put_item(Item=item)
+            _notify_plan_request(item)
+            print(f"plan request {rid} from {sub} ({rt})")
+            return _resp(200, {"ok": True, "id": rid})
+        if rk == "GET /coach/plan-requests":   # v65.3
+            if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+            q = TABLE.query(IndexName="GSI1", KeyConditionExpression="GSI1PK = :p", ExpressionAttributeValues={":p": "PLANREQ"},
+                            ScanIndexForward=False, Limit=100)
+            out = [{k: v for k, v in it.items() if k not in ("PK", "GSI1PK", "GSI1SK")} | {"athleteSub": it["PK"].split("#", 1)[1]} for it in q.get("Items", [])]
+            return _resp(200, {"requests": out})
         if rk == "GET /me/billing":   # v65
             prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
             _em, _bc = _effective_mode(event)   # v65.1
