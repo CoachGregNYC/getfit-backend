@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.3 = POST /me/plan-request (custom plan request: row + email to the coach, one per athlete per day), GET /coach/plan-requests; subscription currentPeriodEnd from the Apple entitlement when a transaction is attached.
+"""GET FIT API v65.3.1 = plan request accepts any non-empty note.
+GET FIT API v65.3 = POST /me/plan-request (custom plan request: row + email to the coach, one per athlete per day), GET /coach/plan-requests; subscription currentPeriodEnd from the Apple entitlement when a transaction is attached.
 GET FIT API v65.2 = a new subscriber gets week 1 at once (delivery horizon = max(this Saturday, anchor+6d)); SUB.billingMode storekit when a transaction is attached.
 GET FIT API v65.1 = paid mode applies only to app builds >= CONFIG/BILLING.minPaidBuild (default 28); /coach/plans returns productId; unverifiable Apple notifications log WARN not ERROR.
 GET FIT API v65.0 = billing: CONFIG/BILLING mode switch, PROFILE.billingExempt, ENT# entitlements from Apple-verified StoreKit transactions (POST /me/iap) and App Store Server Notifications (POST /apple/notifications, public), GET /me/billing, 402 gate on self-serve enroll, coach billing routes.
@@ -1405,7 +1406,7 @@ def lambda_handler(event, context):
             rt = str(b.get("raceType") or "").strip().lower()
             if rt not in ("run", "triathlon", "multisport", "strength", "other"): return _resp(400, {"error": "raceType must be run, triathlon, multisport, strength or other"})
             notes = str(b.get("notes") or "").strip()
-            if len(notes) < 10: return _resp(400, {"error": "tell me a little more (10+ characters)"})
+            if not notes: return _resp(400, {"error": "add a note"})
             rd = b.get("raceDate") or None
             if rd:
                 try: datetime.date.fromisoformat(str(rd)[:10]); rd = str(rd)[:10]
