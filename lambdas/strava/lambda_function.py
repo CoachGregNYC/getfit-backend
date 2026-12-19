@@ -14,6 +14,223 @@ SPORT = {"Run": "run", "VirtualRun": "run", "TrailRun": "run",
          "Elliptical": "conditioning", "HighIntensityIntervalTraining": "conditioning", "Crossfit": "conditioning",
          "StairStepper": "conditioning"}
 
+# ---------- v5.5 offers: "Add to calendar from Strava" ----------
+OFFER_LABELS = {"HighIntensityIntervalTraining": "HIIT", "Crossfit": "CrossFit", "EBikeRide": "E-Bike Ride",
+                "EMountainBikeRide": "E-Mountain Bike Ride", "WeightTraining": "Weight Training"}
+OFFER_FROM_STYPE = {"run": "Run", "tempo": "Run", "timeTrial": "Run", "swim": "Swim", "bike": "Ride",
+                    "row": "Rowing", "strength": "WeightTraining", "conditioning": "Workout"}
+OFFER_FIELDS = ("activityId", "date", "name", "label", "sportType", "sessionType", "distanceMeters",
+                "movingTimeSeconds", "startLocal", "averageHeartRate", "calories")
+OFFER_DAYS = 14
+
+def _sport_label(raw):
+    """Strava's sport name as the athlete should read it: RockClimbing -> Rock Climbing."""
+    raw = str(raw or "Activity")
+    if raw in OFFER_LABELS: return OFFER_LABELS[raw]
+    out = ""
+    for i, ch in enumerate(raw):
+        if i and ch.isupper() and raw[i - 1].islower(): out += " "
+        out += ch
+    return out[:40] or "Activity"
+
+def _iso_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+
+def _cond_failed(e):
+    return "ConditionalCheckFailed" in (type(e).__name__ + " " + str(e))
+
+def _offer_account(recs, date):
+    rec = recs[0]
+    if len(recs) > 1:
+        with_sched = [x for x in recs if _has_schedule_near(x["PK"].replace("USER#", ""), date)]
+        if with_sched: rec = with_sched[0]
+    return rec["PK"].replace("USER#", "")
+
+def _offer_put(sub, act, stype, reason, force=False):
+    """Save an activity as an offer. Never raises: a failed offer must not break matching."""
+    try:
+        aid = int(act.get("id") or 0)
+        date = str(act.get("start_date_local") or "")[:10]
+        secs = int(act.get("moving_time") or 0)
+        if not aid or not date or secs <= 0: return False
+        sport = str(act.get("sport_type") or act.get("type") or "")[:60]
+        item = {"PK": f"USER#{sub}", "SK": f"STRAVAACT#{date}#{aid}", "itemType": "STRAVAACT",
+                "activityId": aid, "date": date, "status": "offered",
+                "name": str(act.get("name") or "")[:120], "label": _sport_label(sport),
+                "sportType": sport, "sessionType": stype or "other",
+                "distanceMeters": int(act.get("distance") or 0), "movingTimeSeconds": secs,
+                "startLocal": str(act.get("start_date_local") or ""),
+                "reason": str(reason or "")[:200], "createdAt": int(time.time())}
+        if act.get("average_heartrate"): item["averageHeartRate"] = int(round(float(act["average_heartrate"])))
+        if act.get("calories"): item["calories"] = int(round(float(act["calories"])))
+        if force:
+            TABLE.put_item(Item=item)
+        else:
+            TABLE.put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
+        print(f"offer saved: {item['SK']} ({item['label']}, {secs}s) sub {sub}: {reason}")
+        return True
+    except Exception as e:
+        if not _cond_failed(e): print(f"offer write failed for sub {sub}: {e}")
+        return False
+
+def _offer_from_suggestion(sub, sug, stype):
+    """A suggestion taken off a session goes back to the athlete as an offer."""
+    st = "run" if stype in ("tempo", "timeTrial") else (stype if stype in OFFER_FROM_STYPE else "other")
+    return _offer_put(sub, {"id": sug.get("activityId"), "name": sug.get("name"),
+                            "distance": sug.get("distanceMeters"), "moving_time": sug.get("movingTimeSeconds"),
+                            "start_date_local": sug.get("startLocal"),
+                            "sport_type": OFFER_FROM_STYPE.get(str(stype), "Workout")},
+                      st, "released from a session", force=True)
+
+def _offer_get(sub, activity_id, date=None):
+    try: aid = int(activity_id)
+    except Exception: return None
+    if date:
+        return TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": f"STRAVAACT#{str(date)[:10]}#{aid}"}).get("Item")
+    kw = {"KeyConditionExpression": Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("STRAVAACT#")}
+    while True:
+        q = TABLE.query(**kw)
+        for it in q.get("Items", []):
+            if int(it.get("activityId") or 0) == aid: return it
+        if "LastEvaluatedKey" not in q: return None
+        kw["ExclusiveStartKey"] = q["LastEvaluatedKey"]
+
+def _offer_claim(o, status, session_sk=None):
+    """Move an offer from 'offered' to another status exactly once. False if someone got there first."""
+    names = {"#s": "status"}; vals = {":n": status, ":o": "offered", ":t": int(time.time())}
+    expr = "SET #s = :n, actedAt = :t"
+    if session_sk:
+        expr += ", sessionSK = :k"; vals[":k"] = session_sk
+    try:
+        TABLE.update_item(Key={"PK": o["PK"], "SK": o["SK"]}, UpdateExpression=expr,
+                          ConditionExpression="#s = :o", ExpressionAttributeNames=names,
+                          ExpressionAttributeValues=vals)
+        return True
+    except Exception as e:
+        if _cond_failed(e): return False
+        raise
+
+def _clock(secs):
+    secs = int(secs or 0); h, r = divmod(secs, 3600); m, s = divmod(r, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+def _offer_summary(o):
+    parts = [str(o.get("label") or "Activity")]
+    dist = int(o.get("distanceMeters") or 0)
+    if dist > 0: parts.append(f"{dist / 1609.344:.1f}mi")
+    parts.append(_clock(o.get("movingTimeSeconds")))
+    return " ".join(parts)
+
+def _offer_public(o):
+    return {k: o[k] for k in OFFER_FIELDS if k in o}
+
+def _my_workouts_enrollment(sub, date):
+    r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("ENROLLMENT#"))
+    for e in r.get("Items", []):
+        if e.get("planId") == "my-workouts" and e.get("status") == "active": return e["enrollmentId"]
+    eid = str(uuid.uuid4())
+    TABLE.put_item(Item={"PK": f"USER#{sub}", "SK": f"ENROLLMENT#{eid}", "itemType": "ENROLLMENT",
+                         "enrollmentId": eid, "planId": "my-workouts", "planTitle": "My Workouts",
+                         "startDate": date, "status": "active", "coachManaged": False, "createdAt": _iso_now()})
+    return eid
+
+def _offer_add(sub, o):
+    """Athlete tapped Add: the offer becomes a completed My Workouts session."""
+    date = str(o["date"]); raw = _offer_summary(o)
+    sk = f"SCHED#{date}#{uuid.uuid4()}"
+    if not _offer_claim(o, "added", sk):
+        cur = TABLE.get_item(Key={"PK": o["PK"], "SK": o["SK"]}).get("Item") or {}
+        if cur.get("status") != "added" or not cur.get("sessionSK"):
+            return 409, {"error": f"this activity was already {cur.get('status', 'handled')}"}
+        sk = cur["sessionSK"]
+        if TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": sk}).get("Item"):
+            return 200, {"ok": True, "already": True, "sk": sk, "date": date}
+        # claimed on an earlier try that never wrote the session: finish the job under the same key
+    eid = _my_workouts_enrollment(sub, date)
+    result = raw
+    if o.get("averageHeartRate"): result += f" \u00b7 avg HR {int(o['averageHeartRate'])}"
+    if o.get("calories"): result += f" \u00b7 {int(o['calories'])} cal"
+    title = (str(o.get("name") or "").strip() or str(o.get("label") or "Activity"))[:60]
+    st = str(o.get("sessionType") or "other")
+    TABLE.put_item(Item={"PK": f"USER#{sub}", "SK": sk, "itemType": "SCHED", "enrollmentId": eid,
+                         "planId": "my-workouts", "planTitle": "My Workouts", "scheduledDate": date,
+                         "title": title, "coachTitle": f"Strava add \u00b7 {date}", "sessionType": st,
+                         "activityLabel": str(o.get("label") or "Activity"), "rawText": raw,
+                         "prescriptions": [], "coachManaged": False, "logStatus": "complete",
+                         "loggedAt": _iso_now(), "logResultText": result,
+                         "logTimeSeconds": int(o.get("movingTimeSeconds") or 0),
+                         "source": "strava-add", "stravaActivityId": int(o["activityId"])})
+    print(f"offer added: {o['SK']} -> {sk} sub {sub}")
+    return 200, {"ok": True, "sk": sk, "date": date, "title": title, "sessionType": st,
+                 "activityLabel": str(o.get("label") or "Activity")}
+
+def _offer_attach(sub, o, session_sk):
+    """Athlete picked a session: the activity becomes an ordinary suggestion on it (still needs Save)."""
+    s = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": session_sk}).get("Item")
+    if not s: return 404, {"error": "session not found"}
+    if s.get("source") == "strava-add": return 400, {"error": "that entry already came from Strava"}
+    if not _offer_claim(o, "attached", session_sk):
+        return 409, {"error": "this activity was already handled"}
+    laps = []
+    try:
+        rec = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "STRAVA"}).get("Item")
+        token = _fresh_token(rec) if rec else None
+        if token: laps = _get(f"https://www.strava.com/api/v3/activities/{int(o['activityId'])}/laps", token)
+    except Exception as e:
+        print(f"attach: laps fetch failed: {e}")
+    if not isinstance(laps, list): laps = []
+    cur = s.get("stravaSuggestion") or {}
+    try: cur_id = int(cur.get("activityId") or 0)
+    except Exception: cur_id = 0
+    if cur_id and cur_id != int(o["activityId"]):
+        _offer_from_suggestion(sub, cur, s.get("sessionType"))
+    sug = {"activityId": int(o["activityId"]), "name": str(o.get("name") or "")[:120],
+           "distanceMeters": int(o.get("distanceMeters") or 0),
+           "movingTimeSeconds": int(o.get("movingTimeSeconds") or 0),
+           "startLocal": str(o.get("startLocal") or ""),
+           "laps": [{"order": i + 1, "seconds": int(l.get("moving_time") or l.get("elapsed_time") or 0),
+                     "distanceMeters": int(l.get("distance") or 0)} for i, l in enumerate(laps[:40])],
+           "fetchedAt": int(time.time())}
+    TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": session_sk},
+                      UpdateExpression="SET stravaSuggestion=:s, stravaActivityId=:a",
+                      ExpressionAttributeValues={":s": sug, ":a": int(o["activityId"])})
+    print(f"offer attached: {o['SK']} -> {session_sk} ({len(sug['laps'])} laps) sub {sub}")
+    return 200, {"ok": True, "sessionSK": session_sk, "laps": len(sug["laps"])}
+
+def offer_backfill(days=3, only_sub=None):
+    """Manual task: offer recent Strava activities that are not on any session and have no offer row."""
+    recs = _scan_all(FilterExpression=Attr("itemType").eq("STRAVA"))
+    if only_sub: recs = [r for r in recs if r["PK"] == f"USER#{only_sub}"]
+    made = 0; looked = 0
+    for rec in recs:
+        sub = rec["PK"].replace("USER#", "")
+        token = _fresh_token(rec)
+        if not token: continue
+        after = int(time.time()) - int(days) * 86400
+        try:
+            acts = _get(f"https://www.strava.com/api/v3/athlete/activities?after={after}&per_page=50", token)
+        except Exception as e:
+            print(f"offerBackfill: list failed for {rec['PK']}: {e}"); continue
+        if not isinstance(acts, list): continue
+        for a in acts:
+            looked += 1
+            aid = int(a.get("id") or 0); date = str(a.get("start_date_local") or "")[:10]
+            if not aid or not date: continue
+            if _offer_get(sub, aid, date): continue
+            on_session = False
+            for d in (date, _shift(date, -1), _shift(date, 1)):
+                q = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
+                                Key("SK").begins_with(f"SCHED#{d}"))
+                for s in q.get("Items", []):
+                    try:
+                        if int(s.get("stravaActivityId") or 0) == aid: on_session = True
+                    except Exception: pass
+            if on_session: continue
+            stype = SPORT.get(a.get("type") or a.get("sport_type", "")) or "other"
+            if _offer_put(sub, a, stype, "backfill"): made += 1
+    print(f"offerBackfill: {len(recs)} athlete(s), {looked} activit(ies) checked, {made} offer(s) saved")
+    return {"athletes": len(recs), "checked": looked, "offers": made}
+
 def _scan_all(**kw):
     """v5.1: full-table scans must paginate — a single page (1 MB) silently drops
     linked athletes whose rows land past page one (that is how Rusty got zero matches)."""
@@ -70,6 +287,10 @@ def _fresh_token(rec):
             ":r": tok["refresh_token"], ":e": int(tok["expires_at"])})
     return tok["access_token"]
 
+# v5.5 (2026-12-19): "Add to calendar from Strava". Activities with no session, and sports with no
+#   GET FIT type (yoga, climbing), are kept as offers (STRAVAACT rows) instead of being dropped.
+#   Routes: GET /strava/offers, POST /strava/offers/add|attach|dismiss, POST /strava/suggestion/release.
+#   Sessions created by Add (source "strava-add") are never match candidates. Task: offerBackfill.
 # v5.4 (2026-12-06): a second, shorter activity no longer replaces a longer one already attached to
 #   the session (a 4-minute restart was overwriting the real long run). Longest moving time wins;
 #   a tie keeps the first. Also fixes a NameError on the multi-account log line.
@@ -89,6 +310,7 @@ def _cands(sub, date, stype, include_logged=False):
     q = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
                     Key("SK").begins_with(f"SCHED#{date}"))
     _items = q.get("Items", [])
+    _items = [s for s in _items if s.get("source") != "strava-add"]   # v5.5: entries added from Strava are never candidates
     out = [s for s in _items if s.get("sessionType") == stype]
     if not out and stype == "run":  # stravafix-v1-runfamily: tempo and time-trial sessions are runs
         out = [s for s in _items if s.get("sessionType") in ("tempo", "timeTrial")]
@@ -147,7 +369,10 @@ def _match_activity(recs, token, act, source="webhook"):
     stype = SPORT.get(act.get("type") or act.get("sport_type", ""))
     if not stype:
         print(f"unmapped sport {act.get('type') or act.get('sport_type')} ({source}) for {recs[0]['PK']}")
-        _mark_seen(recs[0], activity_id); return
+        _mark_seen(recs[0], activity_id)
+        _d0 = str(act.get("start_date_local") or "")[:10]   # v5.5: offer it instead of dropping it
+        if _d0: _offer_put(_offer_account(recs, _d0), act, "other", "sport has no session type")
+        return
     date = (act.get("start_date_local") or "")[:10]
     if not date: return
     # pick the account: the one with a schedule near this date, else scan order
@@ -174,6 +399,7 @@ def _match_activity(recs, token, act, source="webhook"):
     _mark_seen(rec, activity_id)
     if len(cands) != 1:
         print(f"unmatched ({source}): {reason} sub {sub}")
+        _offer_put(sub, act, stype, reason)   # v5.5
         TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": "STRAVA"},
             UpdateExpression="SET lastUnmatched=:u",
             ExpressionAttributeValues={":u": {"activityId": int(activity_id),
@@ -189,6 +415,7 @@ def _match_activity(recs, token, act, source="webhook"):
         _cur_id, _cur_secs = 0, 0
     if _cur_id and _cur_id != int(activity_id) and _cur_secs >= _new_secs:
         print(f"kept longer activity ({source}): {cands[0]['SK']} keeps {_cur_id} ({_cur_secs}s); skipped {activity_id} ({_new_secs}s) sub {sub}")
+        _offer_put(sub, act, stype, "second activity for a session that already has one")   # v5.5
         TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": "STRAVA"},
             UpdateExpression="SET lastUnmatched=:u",
             ExpressionAttributeValues={":u": {"activityId": int(activity_id),
@@ -211,6 +438,8 @@ def _match_activity(recs, token, act, source="webhook"):
                      "distanceMeters": int(l.get("distance") or 0)}
                     for i, l in enumerate(laps[:40])],
            "fetchedAt": int(time.time())}
+    if _cur_id and _cur_id != int(activity_id) and cands[0].get("logStatus") not in ("complete", "missed"):   # v5.5
+        _offer_from_suggestion(sub, _cur, stype)   # the activity being replaced goes back to the athlete as an offer
     TABLE.update_item(Key={"PK": cands[0]["PK"], "SK": cands[0]["SK"]},
         UpdateExpression="SET stravaSuggestion=:s, stravaActivityId=:a",
         ExpressionAttributeValues={":s": sug, ":a": int(activity_id)})
@@ -255,6 +484,8 @@ def reconcile(days=2):
 def lambda_handler(event, context):
     if isinstance(event, dict) and event.get("task") == "reconcile":
         return _resp(200, reconcile(days=int(event.get("days", 2))))
+    if isinstance(event, dict) and event.get("task") == "offerBackfill":   # v5.5, manual only
+        return _resp(200, offer_backfill(days=int(event.get("days", 3)), only_sub=event.get("sub")))
     rk = event.get("routeKey", "")
     claims = (event.get("requestContext", {}).get("authorizer", {})
               .get("jwt", {}).get("claims", {}))
@@ -348,5 +579,58 @@ def lambda_handler(event, context):
         if not sub: return _resp(401, {"error": "auth required"})
         TABLE.delete_item(Key={"PK": f"USER#{sub}", "SK": "STRAVA"})
         return _resp(200, {"ok": True})
+
+    # ---------- v5.5 offers ----------
+    if rk == "GET /strava/offers":
+        if not sub: return _resp(401, {"error": "auth required"})
+        q = event.get("queryStringParameters") or {}
+        import datetime as _d
+        _today = _d.datetime.now(_d.timezone.utc).date()
+        frm = str(q.get("from") or (_today - _d.timedelta(days=OFFER_DAYS)).isoformat())[:10]
+        to = str(q.get("to") or (_today + _d.timedelta(days=1)).isoformat())[:10]
+        out = []
+        kw = {"KeyConditionExpression": Key("PK").eq(f"USER#{sub}") &
+              Key("SK").between(f"STRAVAACT#{frm}", f"STRAVAACT#{to}#~")}
+        while True:
+            r = TABLE.query(**kw)
+            out += [_offer_public(o) for o in r.get("Items", []) if o.get("status") == "offered"]
+            if "LastEvaluatedKey" not in r: break
+            kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+        out.sort(key=lambda o: str(o.get("startLocal") or o.get("date") or ""))
+        return _resp(200, {"offers": out, "count": len(out)})
+
+    if rk in ("POST /strava/offers/add", "POST /strava/offers/attach", "POST /strava/offers/dismiss"):
+        if not sub: return _resp(401, {"error": "auth required"})
+        try: b = json.loads(event.get("body") or "{}")
+        except ValueError: return _resp(400, {"error": "bad JSON"})
+        o = _offer_get(sub, b.get("activityId"), b.get("date"))
+        if not o: return _resp(404, {"error": "activity not found"})
+        if rk == "POST /strava/offers/add":
+            code, body = _offer_add(sub, o)
+            return _resp(code, body)
+        if o.get("status") != "offered":
+            return _resp(409, {"error": f"this activity was already {o.get('status')}"})
+        if rk == "POST /strava/offers/dismiss":
+            if not _offer_claim(o, "dismissed"): return _resp(409, {"error": "this activity was already handled"})
+            return _resp(200, {"ok": True})
+        ssk = str(b.get("sessionSK") or "")
+        if not ssk.startswith("SCHED#"): return _resp(400, {"error": "sessionSK required"})
+        code, body = _offer_attach(sub, o, ssk)
+        return _resp(code, body)
+
+    if rk == "POST /strava/suggestion/release":
+        if not sub: return _resp(401, {"error": "auth required"})
+        try: b = json.loads(event.get("body") or "{}")
+        except ValueError: return _resp(400, {"error": "bad JSON"})
+        ssk = str(b.get("sessionSK") or "")
+        if not ssk.startswith("SCHED#"): return _resp(400, {"error": "sessionSK required"})
+        s = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": ssk}).get("Item")
+        if not s: return _resp(404, {"error": "session not found"})
+        sug = s.get("stravaSuggestion")
+        if not sug: return _resp(404, {"error": "no Strava activity on that session"})
+        offered = _offer_from_suggestion(sub, sug, s.get("sessionType"))
+        TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": ssk},
+                          UpdateExpression="REMOVE stravaSuggestion, stravaActivityId")
+        return _resp(200, {"ok": True, "offered": bool(offered)})
 
     return _resp(404, {"error": f"no route {rk}"})
