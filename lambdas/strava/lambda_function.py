@@ -46,6 +46,34 @@ def _offer_account(recs, date):
         if with_sched: rec = with_sched[0]
     return rec["PK"].replace("USER#", "")
 
+# v5.6 (2026-12-19): attach guards (no displacement, no sport mismatch, no logged target),
+#   POST /strava/offers/reopen (undo an Add), and _offer_put skips activities already on a session.
+_OFFER_COMPAT = {
+    "run": {"run", "tempo", "timeTrial", "intervals"},
+    "swim": {"swim"}, "bike": {"bike"}, "row": {"row"},
+    "strength": {"strength", "conditioning"}, "conditioning": {"strength", "conditioning"},
+}
+
+def _offer_compatible(offer_stype, session_stype):
+    """True when an offer of this session type may be attached to a session of that type."""
+    return str(session_stype or "") in _OFFER_COMPAT.get(str(offer_stype or "other"), set())
+
+def _activity_on_session(sub, aid, date):
+    """True when a SCHED row on date (or the day either side) already carries this Strava activity."""
+    try:
+        aid = int(aid or 0)
+        if not aid: return False
+        for d in (date, _shift(date, -1), _shift(date, 1)):
+            q = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with(f"SCHED#{d}"))
+            for s in q.get("Items", []):
+                try:
+                    if int(s.get("stravaActivityId") or 0) == aid: return True
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"_activity_on_session failed: {e}")
+    return False
+
 def _offer_put(sub, act, stype, reason, force=False):
     """Save an activity as an offer. Never raises: a failed offer must not break matching."""
     try:
@@ -53,6 +81,8 @@ def _offer_put(sub, act, stype, reason, force=False):
         date = str(act.get("start_date_local") or "")[:10]
         secs = int(act.get("moving_time") or 0)
         if not aid or not date or secs <= 0: return False
+        if not force and _activity_on_session(sub, aid, date):   # v5.6
+            print(f"offer skipped: {aid} already on a session near {date} sub {sub}"); return False
         sport = str(act.get("sport_type") or act.get("type") or "")[:60]
         item = {"PK": f"USER#{sub}", "SK": f"STRAVAACT#{date}#{aid}", "itemType": "STRAVAACT",
                 "activityId": aid, "date": date, "status": "offered",
@@ -169,6 +199,13 @@ def _offer_attach(sub, o, session_sk):
     s = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": session_sk}).get("Item")
     if not s: return 404, {"error": "session not found"}
     if s.get("source") == "strava-add": return 400, {"error": "that entry already came from Strava"}
+    # v5.6 guards: never displace an activity, never attach onto a logged session, sports must fit
+    if s.get("stravaSuggestion") or int(s.get("stravaActivityId") or 0):
+        return 409, {"error": "that workout already has a Strava activity \u2014 release it first", "reason": "occupied"}
+    if s.get("logStatus") in ("complete", "missed"):
+        return 409, {"error": "that workout is already logged", "reason": "logged"}
+    if not _offer_compatible(o.get("sessionType"), s.get("sessionType")):
+        return 409, {"error": f"a {o.get('label') or o.get('sessionType') or 'activity'} can't be attached to a {s.get('sessionType') or 'that'} workout", "reason": "sport"}
     if not _offer_claim(o, "attached", session_sk):
         return 409, {"error": "this activity was already handled"}
     laps = []
@@ -617,6 +654,28 @@ def lambda_handler(event, context):
         if not ssk.startswith("SCHED#"): return _resp(400, {"error": "sessionSK required"})
         code, body = _offer_attach(sub, o, ssk)
         return _resp(code, body)
+
+    if rk == "POST /strava/offers/reopen":   # v5.6: undo an Add
+        if not sub: return _resp(401, {"error": "auth required"})
+        try: b = json.loads(event.get("body") or "{}")
+        except ValueError: return _resp(400, {"error": "bad JSON"})
+        o = _offer_get(sub, b.get("activityId"), b.get("date"))
+        if not o: return _resp(404, {"error": "activity not found"})
+        if o.get("status") != "added":
+            return _resp(409, {"error": f"this activity is {o.get('status')}, not added"})
+        ssk = str(o.get("sessionSK") or "")
+        if ssk:
+            s = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": ssk}).get("Item")
+            if s and s.get("source") != "strava-add":
+                return _resp(409, {"error": "that entry wasn't created by Add"})
+            if s:
+                TABLE.delete_item(Key={"PK": f"USER#{sub}", "SK": ssk})
+        TABLE.update_item(Key={"PK": o["PK"], "SK": o["SK"]},
+                          UpdateExpression="SET #s = :o, reopenedAt = :t REMOVE sessionSK, actedAt",
+                          ExpressionAttributeNames={"#s": "status"},
+                          ExpressionAttributeValues={":o": "offered", ":t": int(time.time())})
+        print(f"offer reopened: {o['SK']} (session {ssk or '-'} removed) sub {sub}")
+        return _resp(200, {"ok": True, "date": o.get("date")})
 
     if rk == "POST /strava/suggestion/release":
         if not sub: return _resp(401, {"error": "auth required"})

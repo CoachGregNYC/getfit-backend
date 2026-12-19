@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.5.1</div>
+    <div>v5.5.2</div>
   </div>
 </aside>
 <div class="main">
@@ -1703,7 +1703,8 @@ function toggleGroup(g,forceOpen){
 /* ---- v4.1.0 Admin: Members + Builds ---- */
 // Release ledger — one line per build. Keep newest first. status: dev | live | old | rej
 const RELEASES=[
-  {store:"1.6.1",build:"1.6.1 (31)",released:"2026-12-16",status:"live",what:"New welcome tour: eight cards with real screenshots, benchmark entry right after sign-up, replay from Profile → Support → Take the tour; sign-in screen rebuilt with Create account first, Sign In, Sign in with Apple at equal size, coach code as a link (same stack on the storefront sign-in gate)"},
+  {store:"1.6.2",build:"1.6.2 (38)",released:"2026-12-19",status:"live",what:"First-week fixes from real subscribers: one Save per self-log (no more ghost sessions), swipe-to-delete unfilled logs; 5K question removed from sign-up (every run plan tests it in week 1); day-picker rule explained; Face ID asked once; renewal date from the App Store entitlement; Calendar shows when the first week lands; Custom plan request form (Plans tile, shelf footers, Profile → Support); notification ask only after a first enrollment or log, one re-ask after 7 days; Swim & Lift emoji; tour housekeeping"},
+  {store:"1.6.1",build:"1.6.1 (31)",released:"2026-12-16",status:"old",what:"New welcome tour: eight cards with real screenshots, benchmark entry right after sign-up, replay from Profile → Support → Take the tour; sign-in screen rebuilt with Create account first, Sign In, Sign in with Apple at equal size, coach code as a link (same stack on the storefront sign-in gate)"},
   {store:"1.6",build:"1.6 (30)",released:"2026-12-14",status:"old",what:"Plan subscriptions: 19 monthly App Store products, first month free, server-verified entitlements (StoreKit 2 + App Store Server Notifications), paywall with 402 retry, Membership screen with Restore / Manage / Terms; 5/3/1 AMRAP week updates the estimated 1RM; welcome note on every plan; sign-out crash fix; storefront reloads when its plan changes; all free-launch copy removed"},
   {store:"1.5.2",build:"1.5.2 (27)",released:"2026-12-12",status:"old",what:"Schedule refresh never fails silently: a small notice with Retry and Last updated on Today, Calendar, the session screen and the log form; the schedule refreshes when a session is opened; automatic retry while the app is open; 15-second timeout on the schedule request; Last synced only updates after a real success"},
   {store:"1.5.1",build:"1.5.1 (26)",released:"2026-12-07",status:"old",what:"Time trials save their benchmark automatically: Finish Time log, Strava results scaled to the exact distance, a saved-benchmark confirmation, and paces update on their own; server benchmarks download on every sync; TIME TRIAL chip; true plan length in Week N of M; benchmarks upload once with the right source; notification prompt now reaches athletes who were already signed in, with a retry for device registration"},
