@@ -1,6 +1,7 @@
 import numbers
 import datetime
 """GET FIT API v65.3.1 = plan request accepts any non-empty note.
+GET FIT API v65.4 = every SCHED# query walks all DynamoDB pages (/me/schedule no longer truncates at 1 MB; same for end-enrollment, leave-plan, coach remove, coach stats).
 GET FIT API v65.3 = POST /me/plan-request (custom plan request: row + email to the coach, one per athlete per day), GET /coach/plan-requests; subscription currentPeriodEnd from the Apple entitlement when a transaction is attached.
 GET FIT API v65.2 = a new subscriber gets week 1 at once (delivery horizon = max(this Saturday, anchor+6d)); SUB.billingMode storekit when a transaction is attached.
 GET FIT API v65.1 = paid mode applies only to app builds >= CONFIG/BILLING.minPaidBuild (default 28); /coach/plans returns productId; unverifiable Apple notifications log WARN not ERROR.
@@ -507,12 +508,23 @@ def load_plan(plan_id):
     sessions = sorted((i for i in items if i["SK"].startswith("SESSION#")), key=lambda i: i["SK"])
     return meta, sessions
 
-def _sched_q(user_sub, frm, to):
+def _sched_all(user_sub, frm=None, to=None):
+    """v65.4: every SCHED# row for the athlete (optionally between two dates), across all DynamoDB pages."""
     cond = Key("PK").eq(f"USER#{user_sub}")
     cond = cond & (Key("SK").between(f"SCHED#{frm}", f"SCHED#{to}#zzzz") if frm and to
                    else Key("SK").begins_with("SCHED#"))
-    r = TABLE.query(KeyConditionExpression=cond)
-    return r.get("Items", []), r["Count"]
+    rows, lek, pages = [], None, 0
+    while True:
+        kw = {"KeyConditionExpression": cond}
+        if lek: kw["ExclusiveStartKey"] = lek
+        r = TABLE.query(**kw); rows += r.get("Items", []); lek = r.get("LastEvaluatedKey"); pages += 1
+        if not lek: break
+    if pages > 1: print(f"[v65.4] SCHED# query for {user_sub[:8]} took {pages} pages ({len(rows)} rows)")
+    return rows
+
+def _sched_q(user_sub, frm, to):
+    items = _sched_all(user_sub, frm, to)
+    return items, len(items)
 
 def _move(user_sub, sk, new_date):
     old = TABLE.get_item(Key={"PK": f"USER#{user_sub}", "SK": sk}).get("Item")
@@ -1231,7 +1243,7 @@ def _end_enrollments_for_product(sub, product_id, reason):
             TABLE.update_item(Key={"PK": e["PK"], "SK": f"SUB#{e.get('planId')}"}, UpdateExpression="SET #s = :s, autoRenew = :f, endedReason = :r",
                               ExpressionAttributeNames={"#s": "status"}, ExpressionAttributeValues={":s": "ended", ":f": False, ":r": reason})
         except Exception as ex: print(f"sub row update skipped: {ex}")
-        sr = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with("SCHED#"))
+        sr = {"Items": _sched_all(sub)}   # v65.4: all pages
         for s in sr.get("Items", []):
             if s.get("enrollmentId") != eid: continue
             if s["SK"].split("#")[1] <= today: continue
@@ -1471,8 +1483,7 @@ def lambda_handler(event, context):
             if not subitem:
                 return _resp(404, {"error": "no subscription for that plan"})
             eid = subitem.get("enrollmentId")
-            r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
-                            Key("SK").begins_with("SCHED#"))
+            r = {"Items": _sched_all(sub)}   # v65.4: all pages
             removed = 0
             with TABLE.batch_writer() as bw:
                 for it in r.get("Items", []):
@@ -1641,8 +1652,7 @@ def lambda_handler(event, context):
             if not er2: return _resp(404, {"error": "enrollment not found"})
             if er2.get("coachManaged"): return _resp(403, {"error": "coach-managed plans can't be left here"})
             today_iso = _today().isoformat()
-            r2 = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") &
-                             Key("SK").begins_with("SCHED#"))
+            r2 = {"Items": _sched_all(sub)}   # v65.4: all pages
             doomed = [s for s in r2.get("Items", [])
                       if s.get("enrollmentId") == eid
                       and (s.get("scheduledDate") or "") >= today_iso
@@ -2055,8 +2065,7 @@ def lambda_handler(event, context):
             a = b["athleteSub"]; eid = b["enrollmentId"]
             enr = TABLE.get_item(Key={"PK": f"USER#{a}", "SK": f"ENROLLMENT#{eid}"}).get("Item")
             if not enr: return _resp(404, {"error": "enrollment not found"})
-            r = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{a}") &
-                            Key("SK").begins_with("SCHED#"))
+            r = {"Items": _sched_all(a)}   # v65.4: all pages
             removed = 0
             with TABLE.batch_writer() as bw:
                 for it in r.get("Items", []):
@@ -2287,8 +2296,7 @@ def lambda_handler(event, context):
                 whoop_row = TABLE.get_item(Key={"PK": f"USER#{asub}", "SK": "WHOOP"}).get("Item") or {}
                 enr = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{asub}") &
                                   Key("SK").begins_with("ENROLLMENT#")).get("Items", [])
-                sched = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{asub}") &
-                                    Key("SK").begins_with("SCHED#")).get("Items", [])
+                sched = _sched_all(asub)   # v65.4: all pages
                 logged = sum(1 for s in sched if s.get("logStatus", "pending") != "pending")
                 missed = sum(1 for s in sched if s.get("logStatus", "pending") == "pending"
                              and (s.get("scheduledDate") or "9999") < today_s)
