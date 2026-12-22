@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.3.1 = plan request accepts any non-empty note.
+"""GET FIT API v65.5 = optional mobile number + SMS consent on the profile (POST /me/profile mobileNumber, smsConsent, smsConsentSource, smsConsentVersion; GET /me/profile returns mobileNumber, smsConsent, mobileVerified). Each grant or revoke writes a SMSCONSENT# record with time and IP. The number is never returned to the coach.
+GET FIT API v65.3.1 = plan request accepts any non-empty note.
 GET FIT API v65.4 = every SCHED# query walks all DynamoDB pages (/me/schedule no longer truncates at 1 MB; same for end-enrollment, leave-plan, coach remove, coach stats).
 GET FIT API v65.3 = POST /me/plan-request (custom plan request: row + email to the coach, one per athlete per day), GET /coach/plan-requests; subscription currentPeriodEnd from the Apple entitlement when a transaction is attached.
 GET FIT API v65.2 = a new subscriber gets week 1 at once (delivery horizon = max(this Saturday, anchor+6d)); SUB.billingMode storekit when a transaction is attached.
@@ -1263,6 +1264,58 @@ def _billing_gate(sub, plan_id, event=None):
     if _active_entitlement(sub, pid): return None
     return _resp(402, {"error": "subscription required", "planId": plan_id, "productId": pid, "priceMonthly": meta.get("priceMonthly")})
 
+# ---------- v65.5 mobile number + SMS consent ----------
+# The app shows an optional "Mobile number" field with a separate, unticked consent box.
+# A number is stored only together with consent. Clearing the number or unticking the box removes it.
+# Every grant and revoke is also written as its own SMSCONSENT# row: carriers can ask for the consent record.
+_US_E164 = re.compile(r"^\+1[2-9]\d{2}[2-9]\d{6}$")
+
+def _sms_consent_parse(b):
+    """(number, consent, error). Consent true needs a valid US number; anything else means 'no number'."""
+    consent = b.get("smsConsent") is True
+    num = b.get("mobileNumber")
+    num = str(num).strip() if num not in (None, "") else None
+    if consent:
+        if not num or not _US_E164.match(num):
+            return None, False, "mobileNumber must be a US mobile number like +12125550123"
+        return num, True, None
+    return None, False, None
+
+def _sms_consent_save(sub, event, b, num, consent):
+    """Apply a parsed consent change to the PROFILE row. Returns what GET /me/profile would now say."""
+    now = _iso_now()
+    http = ((event or {}).get("requestContext") or {}).get("http") or {}
+    ip = str(http.get("sourceIp") or "unknown")[:64]
+    ua = str(http.get("userAgent") or "unknown")[:200]
+    src_ = str(b.get("smsConsentSource") or "unknown")[:20]
+    ver = str(b.get("smsConsentVersion") or "unknown")[:20]
+    key = {"PK": f"USER#{sub}", "SK": "PROFILE"}
+    prof = TABLE.get_item(Key=key).get("Item") or {}
+    had = bool(prof.get("smsConsent")); old = prof.get("mobileNumber")
+    def _audit(action, number):
+        TABLE.put_item(Item={"PK": f"USER#{sub}", "SK": f"SMSCONSENT#{now}#{uuid.uuid4().hex[:8]}", "itemType": "SMSCONSENT",
+                             "action": action, "mobileNumber": number or "none", "at": now, "ip": ip, "userAgent": ua,
+                             "source": src_, "version": ver})
+    if consent:
+        same = had and old == num and str(prof.get("smsConsentVersion") or "") == ver
+        if same:
+            return {"mobileNumber": num, "smsConsent": True, "mobileVerified": bool(prof.get("mobileVerified"))}
+        keep_verified = bool(prof.get("mobileVerified")) and old == num   # same number, new wording: still verified
+        TABLE.update_item(Key=key,
+            UpdateExpression="SET mobileNumber = :n, smsConsent = :t, smsConsentAt = :a, smsConsentIp = :i, "
+                             "smsConsentSource = :s, smsConsentVersion = :v, mobileVerified = :mv REMOVE smsConsentRevokedAt",
+            ExpressionAttributeValues={":n": num, ":t": True, ":a": now, ":i": ip, ":s": src_, ":v": ver, ":mv": keep_verified})
+        _audit("granted", num)
+        print(f"[v65.5] sms consent granted sub {sub} source {src_} version {ver}")
+        return {"mobileNumber": num, "smsConsent": True, "mobileVerified": keep_verified}
+    if had or old:
+        TABLE.update_item(Key=key,
+            UpdateExpression="SET smsConsent = :f, mobileVerified = :f, smsConsentRevokedAt = :a REMOVE mobileNumber",
+            ExpressionAttributeValues={":f": False, ":a": now})
+        _audit("revoked", old)
+        print(f"[v65.5] sms consent revoked sub {sub} source {src_}")
+    return {"mobileNumber": None, "smsConsent": False, "mobileVerified": False}
+
 def lambda_handler(event, context):
     if isinstance(event, dict) and event.get("task") == "deliverWeeks":
         return _resp(200, sweep_deliveries())
@@ -1620,12 +1673,17 @@ def lambda_handler(event, context):
                 _bd = str(b.get("birthDate") or "").strip()
                 if _bd and not _parse_birth(_bd): return _resp(400, {"error": "birthDate must be YYYY-MM-DD"})
                 allowed["birthDate"] = _bd[:10]
-            if not allowed: return _resp(400, {"error": "nothing to update"})
-            upd = ", ".join(f"#{k} = :{k}" for k in allowed)
-            TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"},
-                UpdateExpression=f"SET {upd}",
-                ExpressionAttributeNames={f"#{k}": k for k in allowed},
-                ExpressionAttributeValues={f":{k}": v for k, v in allowed.items()})
+            _sms = ("smsConsent" in b) or ("mobileNumber" in b)   # v65.5
+            if not allowed and not _sms: return _resp(400, {"error": "nothing to update"})
+            if _sms:   # validate before anything is written, so a bad number never half-saves
+                _sms_num, _sms_ok, _sms_err = _sms_consent_parse(b)
+                if _sms_err: return _resp(400, {"error": _sms_err})
+            if allowed:
+                upd = ", ".join(f"#{k} = :{k}" for k in allowed)
+                TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"},
+                    UpdateExpression=f"SET {upd}",
+                    ExpressionAttributeNames={f"#{k}": k for k in allowed},
+                    ExpressionAttributeValues={f":{k}": v for k, v in allowed.items()})
             _pe = (allowed.get("email") or "").strip()
             if _pe:
                 try:
@@ -1635,7 +1693,11 @@ def lambda_handler(event, context):
                                         {"Name": "email_verified", "Value": "true"}])
                 except Exception as e:
                     print(f"v44 email attr update failed: {e}")
-            return _resp(200, {"ok": True, "updated": list(allowed)})
+            _pout = {"ok": True, "updated": list(allowed)}
+            if _sms:   # v65.5
+                _pout.update(_sms_consent_save(sub, event, b, _sms_num, _sms_ok))
+                _pout["updated"] += ["mobileNumber", "smsConsent"]
+            return _resp(200, _pout)
         if rk == "GET /me/enrollments/schedule":   # v64.4
             q = event.get("queryStringParameters") or {}
             info, err = _schedule_info(sub, q.get("enrollmentId") or "")
@@ -1833,6 +1895,9 @@ def lambda_handler(event, context):
             out["birthDate"] = prof.get("birthDate", "")   # v64.0
             out["age"] = _age_from_birth(prof.get("birthDate"))
             out["nextBirthdayDays"] = _days_to_birthday(prof.get("birthDate"))
+            out["mobileNumber"] = prof.get("mobileNumber") or None   # v65.5
+            out["smsConsent"] = bool(prof.get("smsConsent"))
+            out["mobileVerified"] = bool(prof.get("mobileVerified"))
             return _resp(200, out)
         if rk == "POST /photos/presign":
             b = _body(event)
