@@ -14,6 +14,7 @@ SPORT = {"Run": "run", "VirtualRun": "run", "TrailRun": "run",
          "Elliptical": "conditioning", "HighIntensityIntervalTraining": "conditioning", "Crossfit": "conditioning",
          "StairStepper": "conditioning"}
 
+# ---------- v5.8 (2026-12-23): overlap-based Strava/Health dedupe, both directions ----------
 # ---------- v5.7 (2026-12-22): Apple Health workouts as a source (POST /health/activities) ----------
 # ---------- v5.5 offers: "Add to calendar from Strava" ----------
 OFFER_LABELS = {"HighIntensityIntervalTraining": "HIIT", "Crossfit": "CrossFit", "EBikeRide": "E-Bike Ride",
@@ -445,6 +446,32 @@ def _health_duplicate(sub, date, stype, start_local, window=180):
         if u and abs((u - t).total_seconds()) <= window: return True
     return False
 
+def _overlap_duplicate(sub, date, stype, start_local, secs, against):
+    """v5.8: a row from source `against` ("strava"|"health") on this day, same family, whose time range
+    overlaps this one by >= 50% of the shorter. Returns {"kind": "offer"|"suggestion", "sk", "activityId",
+    "status"} or None."""
+    t0 = _parse_local(start_local)
+    if not t0 or int(secs or 0) <= 0: return None
+    t1 = t0 + __import__("datetime").timedelta(seconds=int(secs))
+    fam = {"run": {"run", "tempo", "timeTrial", "intervals"}}.get(stype, {stype}) | {"other"}
+    def ov(u0, usecs):
+        if not u0 or int(usecs or 0) <= 0: return False
+        u1 = u0 + __import__("datetime").timedelta(seconds=int(usecs))
+        inter = (min(t1, u1) - max(t0, u0)).total_seconds()
+        return inter >= 0.5 * min(int(secs), int(usecs))
+    pk = Key("PK").eq(f"USER#{sub}")
+    for it in TABLE.query(KeyConditionExpression=pk & Key("SK").begins_with(f"STRAVAACT#{date}#")).get("Items", []):
+        if str(it.get("source") or "strava") != against: continue
+        if str(it.get("sessionType")) not in fam: continue
+        if ov(_parse_local(it.get("startLocal")), it.get("movingTimeSeconds")):
+            return {"kind": "offer", "sk": it["SK"], "activityId": int(it.get("activityId") or 0), "status": it.get("status")}
+    for s in TABLE.query(KeyConditionExpression=pk & Key("SK").begins_with(f"SCHED#{date}")).get("Items", []):
+        sg = s.get("stravaSuggestion") or {}
+        if not sg or str(sg.get("source") or "strava") != against: continue
+        if ov(_parse_local(sg.get("startLocal")), sg.get("movingTimeSeconds")):
+            return {"kind": "suggestion", "sk": s["SK"], "activityId": int(sg.get("activityId") or 0), "status": s.get("logStatus")}
+    return None
+
 def _health_rec(sub, create=True):
     it = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "HEALTH"}).get("Item")
     if it or not create: return it
@@ -489,6 +516,14 @@ def _match_activity(recs, token, act, source="webhook"):
         if with_sched: rec = with_sched[0]
         print(f"strava athlete {(act.get('athlete') or {}).get('id')} linked to {len(recs)} accounts {subs}; using {rec['PK']}")   # v5.4
     sub = rec["PK"].replace("USER#", "")
+    if source != "health":   # v5.8: the same workout may already be here from Apple Health
+        _hd = _overlap_duplicate(sub, date, stype, act.get("start_date_local"), act.get("moving_time"), "health")
+        if _hd and _hd["kind"] == "offer" and _hd.get("status") == "offered":
+            TABLE.delete_item(Key={"PK": f"USER#{sub}", "SK": _hd["sk"]})
+            print(f"removed Health offer {_hd['sk']}: same workout arrived from Strava ({activity_id}) sub {sub}")
+        elif _hd and _hd["kind"] == "suggestion":
+            act["_replaces_health"] = _hd["sk"]
+            print(f"Strava {activity_id} replaces Health suggestion on {_hd['sk']} (same workout) sub {sub}")
     cands = _cands(sub, date, stype, include_logged=True); reason = ""
     if cands and all(c.get("logStatus") in ("complete", "missed") for c in cands):
         reason = "same day, already logged"
@@ -519,7 +554,7 @@ def _match_activity(recs, token, act, source="webhook"):
         _cur_id = int(_cur.get("activityId") or 0); _cur_secs = int(_cur.get("movingTimeSeconds") or 0)
     except Exception:
         _cur_id, _cur_secs = 0, 0
-    if _cur_id and _cur_id != int(activity_id) and _cur_secs >= _new_secs:
+    if _cur_id and _cur_id != int(activity_id) and _cur_secs >= _new_secs and not act.get("_replaces_health"):   # v5.8
         print(f"kept longer activity ({source}): {cands[0]['SK']} keeps {_cur_id} ({_cur_secs}s); skipped {activity_id} ({_new_secs}s) sub {sub}")
         _offer_put(sub, act, stype, "second activity for a session that already has one")   # v5.5
         TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": rec.get("SK") or "STRAVA"},
@@ -550,7 +585,8 @@ def _match_activity(recs, token, act, source="webhook"):
     if act.get("_source"):                    # v5.7
         sug["source"] = str(act["_source"]); sug["sourceName"] = str(act.get("_sourceName") or "")[:40]
     if _cur_id and _cur_id != int(activity_id) and cands[0].get("logStatus") not in ("complete", "missed"):   # v5.5
-        _offer_from_suggestion(sub, _cur, stype)   # the activity being replaced goes back to the athlete as an offer
+        if not (act.get("_replaces_health") and str(_cur.get("source") or "strava") == "health"):   # v5.8: same workout, don't re-offer
+            _offer_from_suggestion(sub, _cur, stype)   # the activity being replaced goes back to the athlete as an offer
     TABLE.update_item(Key={"PK": cands[0]["PK"], "SK": cands[0]["SK"]},
         UpdateExpression="SET stravaSuggestion=:s, stravaActivityId=:a",
         ExpressionAttributeValues={":s": sug, ":a": int(activity_id)})
@@ -722,7 +758,7 @@ def lambda_handler(event, context):
             act, stype = conv
             hid = act["id"]; date = act["start_date_local"][:10]
             if hid in seen: skipped += 1; continue
-            if _health_duplicate(sub, date, stype, act["start_date_local"]):
+            if _health_duplicate(sub, date, stype, act["start_date_local"]) or _overlap_duplicate(sub, date, stype, act["start_date_local"], act["moving_time"], "strava"):   # v5.8
                 dup += 1; _mark_seen(rec, hid); print(f"health duplicate of a Strava activity: {hid} {date} sub {sub}"); continue
             _match_activity([rec], None, act, source="health")
             if _activity_on_session(sub, hid, date): matched += 1

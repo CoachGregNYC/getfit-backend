@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.5.4</div>
+    <div>v5.5.5</div>
   </div>
 </aside>
 <div class="main">
@@ -1039,7 +1039,7 @@ function integrationsRow(sub){   // v5.3: Strava / WHOOP pills (athleteApi v61)
     :`<span style="display:inline-block;padding:2px 10px;border-radius:999px;border:1px solid #c9d8e8;color:#6b7a90;font-size:12px;margin-right:8px">${label} — not connected</span>`;
   const healthExtra=a.healthLinked?`<span class="muted" style="font-size:12px;white-space:nowrap">${a.healthWatchPaired?"⌚ Watch paired":"no Watch"}${(a.healthSourceNames||[]).length?" · "+esc(a.healthSourceNames.join(", ")):""}${a.healthLastSeenAt?" · last workout "+_rel(new Date(a.healthLastSeenAt*1000).toISOString()):""}</span>`:"";
   return pill("Strava",a.stravaLinked,a.stravaConnectedAt,"#FC4C02")+pill("WHOOP",a.whoopLinked,a.whoopConnectedAt,"#1B2A4A")
-       +pill("Apple Health",a.healthLinked,a.healthConnectedAt,"#E8365D")+healthExtra;   // v5.5.4
+       +pill("Apple Health",a.healthLinked,a.healthConnectedAt,"#E8365D")+healthExtra;   // v5.5.5
 }
 /* ---- v5.4: birthdays (athleteApi v64.0: birthDate / age / nextBirthdayDays on the roster) ---- */
 function _cake(x){
@@ -1338,13 +1338,14 @@ function openSess(sk){
     <div class="sthread" id="sessThread"><span class="muted">Loading…</span></div>
     <p style="margin:10px 0 4px"><b>Workout text</b> <span class="muted">(re-parsed on save — benchmark targets stay live)</span></p>
     <div style="margin:6px 0">Type: <select id="etype">
-      ${["run","swim","bike","strength","conditioning","rest"].map(v=>
+      ${["run","timeTrial","tempo","swim","bike","row","strength","conditioning","rest"].map(v=>
         `<option value="${v}" ${(s.sessionType||"run")===v?"selected":""}>`+
-        v.charAt(0).toUpperCase()+v.slice(1)+`</option>`).join("")}
+        ({timeTrial:"Time Trial",tempo:"Tempo"}[v]||v.charAt(0).toUpperCase()+v.slice(1))+`</option>`).join("")}
     </select> <span id="etypehint" class="muted">${(function(){
       var fw=((s.rawText||"").trim().split(/[\s\u2014]/)[0]||"").toUpperCase();
-      var sg={SWIM:"swim",BIKE:"bike",BRICK:"bike",RUN:"run",STRENGTH:"strength",
+      var sg={SWIM:"swim",BIKE:"bike",BRICK:"bike",RUN:"run",STRENGTH:"strength",ROW:"row",
         PLYO:"conditioning",CORE:"conditioning",RECOVERY:"rest",REST:"rest"}[fw];
+      if(/\bTT\b|time\s*trial/i.test(s.rawText||"")) sg="timeTrial";   // v5.5.5
       return (sg&&sg!==(s.sessionType||"run"))?("text says "+fw):"";})()}</span></div>
     <textarea id="edraw">${esc(s.rawText||"")}</textarea>
     <div class="row" style="margin-top:10px">
@@ -1923,7 +1924,7 @@ async function loadPlanGrid(pid){
         const ty=String(s.sessionType||"").toLowerCase();
         const col=STYPE_COLORS[ty]||"#5B6B82";
         const flag=(s.rawText||"").trim().toLowerCase().split(/[\s:]/)[0];
-        const _fam=t=>({tempo:"run",timeTrial:"run",intervals:"run"})[t]||t;   // v5.5.4: run family
+        const _fam=t=>({tempo:"run",timeTrial:"run",intervals:"run"})[t]||t;   // v5.5.5: run family
         const mismatch=flag&&STYPE_COLORS[flag]&&_fam(flag)!==_fam(ty);
         return `<div class="pgs" style="background:${col}" onclick='openPlanSess("${s.SK}")' title="${esc((s.rawText||"").slice(0,300))}">
           ${mismatch?'<span class="pgflag">⚠</span>':""}${esc(s.title||ty||"session")}</div>`;
@@ -1965,7 +1966,7 @@ function openPlanSess(sk){
   const s=PLANSESS[sk]; if(!s)return;
   const w=Math.floor(parseInt(s.dayOffset||0,10)/7)+1, d2=(parseInt(s.dayOffset||0,10)%7)+1;
   const maxW=Math.max(parseInt(PLANMETA.durationWeeks||0,10)||6,...Object.values(PLANSESS).map(x=>Math.floor(parseInt(x.dayOffset||0,10)/7)+1));
-  const types=["run","swim","bike","strength","rest","conditioning"];
+  const types=["run","timeTrial","tempo","swim","bike","row","strength","conditioning","rest"];   // v5.5.5
   let pe=document.getElementById("planEdit");
   if(!pe){pe=document.createElement("div");pe.id="planEdit";pe.className="card";
     document.getElementById("planGrid").after(pe);}
