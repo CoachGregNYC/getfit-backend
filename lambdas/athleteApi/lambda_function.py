@@ -1,6 +1,7 @@
 import numbers
 import datetime
 """GET FIT API v65.5 = optional mobile number + SMS consent on the profile (POST /me/profile mobileNumber, smsConsent, smsConsentSource, smsConsentVersion; GET /me/profile returns mobileNumber, smsConsent, mobileVerified). Each grant or revoke writes a SMSCONSENT# record with time and IP. The number is never returned to the coach.
+GET FIT API v65.6 = coach roster carries Apple Health link state; coach feed carries stravaActivityId + activity source for links.
 GET FIT API v65.3.1 = plan request accepts any non-empty note.
 GET FIT API v65.4 = every SCHED# query walks all DynamoDB pages (/me/schedule no longer truncates at 1 MB; same for end-enrollment, leave-plan, coach remove, coach stats).
 GET FIT API v65.3 = POST /me/plan-request (custom plan request: row + email to the coach, one per athlete per day), GET /coach/plan-requests; subscription currentPeriodEnd from the Apple entitlement when a transaction is attached.
@@ -2313,7 +2314,11 @@ def lambda_handler(event, context):
                         "logResultText": (s.get("logResultText") or "")[:300],
                         "logComment": (s.get("logComment") or "")[:300],
                         "logPhotoKeys": s.get("logPhotoKeys") or [],
-                        "commentCount": int(s.get("commentCount") or 0), "lastCommentBy": s.get("lastCommentBy")})  # v59
+                        "commentCount": int(s.get("commentCount") or 0), "lastCommentBy": s.get("lastCommentBy"),  # v59
+                        # v65.6 activity link for the dashboard
+                        "stravaActivityId": int(s.get("stravaActivityId") or 0) or None,
+                        "activitySource": str((s.get("stravaSuggestion") or {}).get("source") or "strava") if s.get("stravaActivityId") else None,
+                        "activitySourceName": str((s.get("stravaSuggestion") or {}).get("sourceName") or "") if s.get("stravaActivityId") else None})
                 lek = r.get("LastEvaluatedKey")
                 if not lek: break
             out.sort(key=lambda x: x["loggedAt"], reverse=True)
@@ -2359,6 +2364,7 @@ def lambda_handler(event, context):
                 # v61: integration link rows (written by getfit-strava / getfit-whoop)
                 strava_row = TABLE.get_item(Key={"PK": f"USER#{asub}", "SK": "STRAVA"}).get("Item") or {}
                 whoop_row = TABLE.get_item(Key={"PK": f"USER#{asub}", "SK": "WHOOP"}).get("Item") or {}
+                health_row = TABLE.get_item(Key={"PK": f"USER#{asub}", "SK": "HEALTH"}).get("Item") or {}   # v65.6
                 enr = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{asub}") &
                                   Key("SK").begins_with("ENROLLMENT#")).get("Items", [])
                 sched = _sched_all(asub)   # v65.4: all pages
@@ -2400,7 +2406,13 @@ def lambda_handler(event, context):
                     "stravaLastUnmatched": {k: (strava_row or {}).get("lastUnmatched", {}).get(k) for k in ("date", "reason", "at")} if (strava_row or {}).get("lastUnmatched") else None,
                     "stravaConnectedAt": _link_ts(strava_row),
                     "whoopLinked": bool(whoop_row),
-                    "whoopConnectedAt": _link_ts(whoop_row)})
+                    "whoopConnectedAt": _link_ts(whoop_row),
+                    # v65.6 Apple Health (row written by getfit-strava v5.7)
+                    "healthLinked": bool(health_row),
+                    "healthConnectedAt": _link_ts(health_row),
+                    "healthWatchPaired": bool(health_row.get("watchPaired")),
+                    "healthLastSeenAt": int(health_row.get("lastSeenAt") or 0) or None,
+                    "healthSourceNames": [str(x) for x in (health_row.get("sourceNames") or [])][:10]})
             out.sort(key=lambda x: x["createdAt"], reverse=True)
             return _resp(200, {"athletes": out})
         if rk == "GET /coach/billing":   # v65

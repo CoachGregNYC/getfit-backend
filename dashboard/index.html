@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.5.3</div>
+    <div>v5.5.4</div>
   </div>
 </aside>
 <div class="main">
@@ -739,7 +739,7 @@ function renderFeed(){
     return `<div class="res">
       <div>${st} <a href="#" onclick='adminView("${s.sub}","${esc(nm)}");return false'><b>${esc(nm)}</b></a> — ${esc(s.title)}
         <span class="badge" style="background:${planColor(s.planTitle||"")}">${esc(s.planTitle||"")}</span>
-        <span class="muted">${esc(s.scheduledDate)}${tm}</span></div>
+        <span class="muted">${esc(s.scheduledDate)}${tm}</span>${s.stravaActivityId?(s.activitySource==="health"?`<span style="color:#E8365D;font-size:12px;font-weight:600"> · ♥ ${esc(s.activitySourceName||"Apple Health")}</span>`:`<a href="https://www.strava.com/activities/${s.stravaActivityId}" target="_blank" rel="noopener" style="color:#FC4C02;font-size:12px;font-weight:600;text-decoration:none"> · Strava ↗</a>`):""}</div>
       ${s.logResultText?`<pre style="margin-top:6px">${esc(s.logResultText)}</pre>`:""}
       ${s.logComment?`<p class="muted" style="margin-top:4px">"${esc(s.logComment)}"${s.commentCount?`<span class="cbub" onclick='openThread("${s.sub}","${esc(s.SK||"")}")'>💬 ${s.commentCount}${s.lastCommentBy==="athlete"?" · awaiting reply":""}</span>`:""}</p>`:""}
       ${thumbs(s)}
@@ -1037,7 +1037,9 @@ function integrationsRow(sub){   // v5.3: Strava / WHOOP pills (athleteApi v61)
   const pill=(label,on,when,color)=>on
     ?`<span style="display:inline-block;padding:2px 10px;border-radius:999px;background:${color};color:#fff;font-size:12px;font-weight:600;margin-right:8px">${label} ✓ <span style="font-weight:400;opacity:.85">${when?"since "+esc(when):""}</span></span>`
     :`<span style="display:inline-block;padding:2px 10px;border-radius:999px;border:1px solid #c9d8e8;color:#6b7a90;font-size:12px;margin-right:8px">${label} — not connected</span>`;
-  return pill("Strava",a.stravaLinked,a.stravaConnectedAt,"#FC4C02")+pill("WHOOP",a.whoopLinked,a.whoopConnectedAt,"#1B2A4A");
+  const healthExtra=a.healthLinked?`<span class="muted" style="font-size:12px;white-space:nowrap">${a.healthWatchPaired?"⌚ Watch paired":"no Watch"}${(a.healthSourceNames||[]).length?" · "+esc(a.healthSourceNames.join(", ")):""}${a.healthLastSeenAt?" · last workout "+_rel(new Date(a.healthLastSeenAt*1000).toISOString()):""}</span>`:"";
+  return pill("Strava",a.stravaLinked,a.stravaConnectedAt,"#FC4C02")+pill("WHOOP",a.whoopLinked,a.whoopConnectedAt,"#1B2A4A")
+       +pill("Apple Health",a.healthLinked,a.healthConnectedAt,"#E8365D")+healthExtra;   // v5.5.4
 }
 /* ---- v5.4: birthdays (athleteApi v64.0: birthDate / age / nextBirthdayDays on the roster) ---- */
 function _cake(x){
@@ -1403,6 +1405,10 @@ function openAdd(iso){
         <option value="swim">Swim</option>
         <option value="bike">Bike</option>
         <option value="strength">Strength</option>
+        <option value="timeTrial">Time Trial</option>
+        <option value="tempo">Tempo</option>
+        <option value="row">Row</option>
+        <option value="conditioning">Conditioning</option>
         <option value="rest">Rest</option>
       </select>
     </div>
@@ -1917,7 +1923,8 @@ async function loadPlanGrid(pid){
         const ty=String(s.sessionType||"").toLowerCase();
         const col=STYPE_COLORS[ty]||"#5B6B82";
         const flag=(s.rawText||"").trim().toLowerCase().split(/[\s:]/)[0];
-        const mismatch=flag&&STYPE_COLORS[flag]&&flag!==ty;
+        const _fam=t=>({tempo:"run",timeTrial:"run",intervals:"run"})[t]||t;   // v5.5.4: run family
+        const mismatch=flag&&STYPE_COLORS[flag]&&_fam(flag)!==_fam(ty);
         return `<div class="pgs" style="background:${col}" onclick='openPlanSess("${s.SK}")' title="${esc((s.rawText||"").slice(0,300))}">
           ${mismatch?'<span class="pgflag">⚠</span>':""}${esc(s.title||ty||"session")}</div>`;
       }).join("")+`</div>`;
