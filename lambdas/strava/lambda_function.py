@@ -14,6 +14,7 @@ SPORT = {"Run": "run", "VirtualRun": "run", "TrailRun": "run",
          "Elliptical": "conditioning", "HighIntensityIntervalTraining": "conditioning", "Crossfit": "conditioning",
          "StairStepper": "conditioning"}
 
+# ---------- v5.9 (2026-12-28): results[] per activity on POST /health/activities ----------
 # ---------- v5.8 (2026-12-23): overlap-based Strava/Health dedupe, both directions ----------
 # ---------- v5.7 (2026-12-22): Apple Health workouts as a source (POST /health/activities) ----------
 # ---------- v5.5 offers: "Add to calendar from Strava" ----------
@@ -120,6 +121,37 @@ def _offer_from_suggestion(sub, sug, stype):
                             "_laps": ([{"moving_time": l.get("seconds"), "distance": l.get("distanceMeters")}
                                        for l in (sug.get("laps") or [])] if sug.get("source") == "health" else None)},
                       st, "released from a session", force=True)
+
+def _health_session_for(sub, aid, date):
+    """v5.9: the SCHED row on date (or the day either side) that carries this activity, or None."""
+    try:
+        aid = int(aid or 0)
+        if not aid: return None
+        for d in (date, _shift(date, -1), _shift(date, 1)):
+            q = TABLE.query(KeyConditionExpression=Key("PK").eq(f"USER#{sub}") & Key("SK").begins_with(f"SCHED#{d}"))
+            for s in q.get("Items", []):
+                try:
+                    if int(s.get("stravaActivityId") or 0) == aid: return s
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"_health_session_for failed: {e}")
+    return None
+
+
+def _hres(a, outcome, date, s=None, reason=None):
+    """v5.9: one results[] entry for the app."""
+    r = {"externalId": (a.get("externalId") if isinstance(a, dict) else None), "outcome": outcome, "dayKey": str(date or "")[:10]}
+    if reason: r["reason"] = reason
+    if s:
+        sk = str(s.get("SK") or "")
+        parts = sk.split("#")
+        r["sessionSk"] = sk
+        r["sessionId"] = str(s.get("id") or s.get("sessionId") or (parts[2] if len(parts) > 2 else sk))
+        r["sessionTitle"] = str(s.get("title") or s.get("name") or "")[:80]
+        if len(parts) > 1 and parts[1]: r["dayKey"] = parts[1][:10]
+    return r
+
 
 def _offer_get(sub, activity_id, date=None):
     try: aid = int(activity_id)
@@ -751,23 +783,24 @@ def lambda_handler(event, context):
         if not isinstance(acts, list) or len(acts) > 50: return _resp(400, {"error": "activities: list of at most 50"})
         rec = _health_rec(sub)
         seen = _seen(rec)
-        matched = offered = dup = skipped = 0
+        matched = offered = dup = skipped = 0; results = []   # v5.9
         for a in acts:
             conv = _health_to_act(a) if isinstance(a, dict) else None
-            if not conv: skipped += 1; continue
+            if not conv: skipped += 1; results.append(_hres(a, "skipped", None, reason="invalid")); continue   # v5.9
             act, stype = conv
             hid = act["id"]; date = act["start_date_local"][:10]
-            if hid in seen: skipped += 1; continue
+            if hid in seen: skipped += 1; results.append(_hres(a, "skipped", date, reason="seen")); continue   # v5.9
             if _health_duplicate(sub, date, stype, act["start_date_local"]) or _overlap_duplicate(sub, date, stype, act["start_date_local"], act["moving_time"], "strava"):   # v5.8
-                dup += 1; _mark_seen(rec, hid); print(f"health duplicate of a Strava activity: {hid} {date} sub {sub}"); continue
+                dup += 1; _mark_seen(rec, hid); results.append(_hres(a, "duplicate", date)); print(f"health duplicate of a Strava activity: {hid} {date} sub {sub}"); continue   # v5.9
             _match_activity([rec], None, act, source="health")
-            if _activity_on_session(sub, hid, date): matched += 1
-            elif _offer_get(sub, hid, date): offered += 1
-            else: skipped += 1
+            _s = _health_session_for(sub, hid, date)   # v5.9
+            if _s: matched += 1; results.append(_hres(a, "matched", date, _s))
+            elif _offer_get(sub, hid, date): offered += 1; results.append(_hres(a, "offered", date))
+            else: skipped += 1; results.append(_hres(a, "skipped", date, reason="unmatched"))
         TABLE.update_item(Key={"PK": rec["PK"], "SK": "HEALTH"}, UpdateExpression="SET lastSeenAt=:t",
                           ExpressionAttributeValues={":t": int(time.time())})
         print(f"health activities sub {sub}: {len(acts)} in, matched {matched} offered {offered} dup {dup} skipped {skipped}")
-        return _resp(200, {"matched": matched, "offered": offered, "duplicates": dup, "skipped": skipped})
+        return _resp(200, {"matched": matched, "offered": offered, "duplicates": dup, "skipped": skipped, "results": results})   # v5.9
 
     if rk == "GET /strava/offers":
         if not sub: return _resp(401, {"error": "auth required"})
