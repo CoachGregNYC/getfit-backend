@@ -1009,6 +1009,8 @@ def _race_start(plan_id, race_date, chosen=None):
     start = final - datetime.timedelta(days=(W - 1) * 7 + ((slots[-1] - slots[0]) % 7))
     return start.isoformat(), None
 
+# ---------- v65.7 (2026-12-28): time-trial benchmark guard — activity outside 98-110% of the test distance
+#            never writes a benchmark from a prefilled/moving-time log; athlete-entered (timeSource=entered) wins ----------
 # ---------- v64.5 time trials write their benchmark ----------
 # Logging a session typed timeTrial saves a BENCH row, so plan paces written as
 # "@ N% of 5k TT" resolve to a real pace. Additive and non-fatal: a failure here
@@ -1093,6 +1095,18 @@ def _tt_benchmark(user_sub, session_sk, b):
         if not target:
             print(f"[v64.5] time trial with no known distance ({movement!r}) {session_sk} sub {user_sub}")
             return None
+        _sg = s.get("stravaSuggestion") if isinstance(s.get("stravaSuggestion"), dict) else {}   # v65.7 guard
+        try: _sd = float(_sg.get("distanceMeters") or 0); _smt = int(_sg.get("movingTimeSeconds") or 0)
+        except Exception: _sd, _smt = 0.0, 0
+        _ts = str(b.get("timeSource") or "").strip().lower()
+        try: _lt = int(b.get("logTimeSeconds") or s.get("logTimeSeconds") or 0)
+        except Exception: _lt = 0
+        if _sd > 0 and not (target * 0.98 <= _sd <= target * 1.10) and _ts not in ("entered", "prefilled-laps"):
+            _looks_prefilled = (_smt > 0 and abs(_lt - _smt) <= 2)   # the whole activity's time was used as the test time
+            if _looks_prefilled:
+                print(f"WARN: [v65.7] no benchmark written: attached activity {_sg.get('activityId')} is {int(round(_sd))}m vs "
+                      f"{int(target)}m target, logged time {_lt}s = activity moving time (timeSource={_ts or 'absent'}) {session_sk} sub {user_sub}")
+                return None
         secs, how = _tt_seconds(target, s.get("logResultText"), s.get("logTimeSeconds"), s.get("stravaSuggestion"))
         if not secs:
             print(f"[v64.5] no benchmark written: {how} {session_sk} sub {user_sub}")
@@ -1111,6 +1125,7 @@ def _tt_benchmark(user_sub, session_sk, b):
         TABLE.put_item(Item={**key, "itemType": "BENCH", "movement": movement, "kind": "timeTrial",
             "value": secs, "unit": "sec", "enteredValue": None, "enteredReps": None,
             "dateISO": date_iso, "source": "app", "origin": "timeTrialLog", "sessionSK": session_sk,
+            "timeSource": (_ts or "legacy"),   # v65.7
             "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat()})
         print(f"[v64.5] benchmark {movement} {date_iso} = {secs}s ({how}) sub {user_sub}")
         return {"movement": movement, "dateISO": date_iso, "value": secs, "unit": "sec"}
@@ -1654,6 +1669,7 @@ def lambda_handler(event, context):
                 item["loggedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 if b.get("logResultText"): item["logResultText"] = str(b["logResultText"])[:2000]
                 if b.get("logComment"): item["logComment"] = str(b["logComment"])[:2000]
+                if b.get("timeSource"): item["logTimeSource"] = str(b["timeSource"])[:20]   # v65.7
                 if b.get("logTimeSeconds"):
                     try: item["logTimeSeconds"] = int(b["logTimeSeconds"])
                     except Exception: pass

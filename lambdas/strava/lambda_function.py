@@ -14,6 +14,7 @@ SPORT = {"Run": "run", "VirtualRun": "run", "TrailRun": "run",
          "Elliptical": "conditioning", "HighIntensityIntervalTraining": "conditioning", "Crossfit": "conditioning",
          "StairStepper": "conditioning"}
 
+# ---------- v5.10 (2026-12-28): GET /health/connection (restore after sign-in) ----------
 # ---------- v5.9 (2026-12-28): results[] per activity on POST /health/activities ----------
 # ---------- v5.8 (2026-12-23): overlap-based Strava/Health dedupe, both directions ----------
 # ---------- v5.7 (2026-12-22): Apple Health workouts as a source (POST /health/activities) ----------
@@ -761,6 +762,13 @@ def lambda_handler(event, context):
 
     # ---------- v5.5 offers ----------
     # ---- v5.7 Apple Health ----
+    if rk == "GET /health/connection":   # v5.10
+        if not sub: return _resp(401, {"error": "auth required"})
+        rec = _health_rec(sub, create=False)
+        if not rec: return _resp(200, {"connected": False})
+        return _resp(200, {"connected": True, "connectedAt": int(rec.get("connectedAt") or 0),
+                           "watchPaired": bool(rec.get("watchPaired")), "lastSeenAt": int(rec.get("lastSeenAt") or 0),
+                           "sourceNames": list(rec.get("sourceNames") or [])[:10]})
     if rk == "POST /health/connection":
         if not sub: return _resp(401, {"error": "auth required"})
         try: b = json.loads(event.get("body") or "{}")
