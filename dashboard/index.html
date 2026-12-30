@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.5.7</div>
+    <div>v5.5.8</div>
   </div>
 </aside>
 <div class="main">
@@ -1710,7 +1710,8 @@ function toggleGroup(g,forceOpen){
 /* ---- v4.1.0 Admin: Members + Builds ---- */
 // Release ledger — one line per build. Keep newest first. status: dev | live | old | rej
 const RELEASES=[
-  {store:"2.0.2",build:"2.0.2 (59)",released:"2026-12-29",status:"live",what:"GET FIT 2.0.2 — Apple Watch, automatic: Send this week automatically (runs and rides follow moved/deleted sessions), Log it one-tap on prefilled runs, results notification names the session, Health backfill on every open + Rescan, logged results restored after sign-in, warm-up/recovery laps skipped when prefilling intervals, descriptive Watch titles, Apple Health connection survives sign-out, WHOOP/Health tile states, time-trial prefill gate, Home Screen quick actions, bigger icon, fix: Use these results no longer releases the matched activity"},
+  {store:"2.0.3",build:"2.0.3 (65)",released:"2026-12-29",status:"live",what:"GET FIT 2.0.3 — the Watch, smarter: effort rating from the Watch fills in RPE, Load on Today (7-day vs 28-day), race-day pacer (goal time to the Watch), Siri shortcuts (send this week / log today / what's today), Health probe (debug), sync-deleted sessions tidy Health; lifts-to-Health available but off by default"},
+  {store:"2.0.2",build:"2.0.2 (59)",released:"2026-12-29",status:"old",what:"GET FIT 2.0.2 — Apple Watch, automatic: Send this week automatically (runs and rides follow moved/deleted sessions), Log it one-tap on prefilled runs, results notification names the session, Health backfill on every open + Rescan, logged results restored after sign-in, warm-up/recovery laps skipped when prefilling intervals, descriptive Watch titles, Apple Health connection survives sign-out, WHOOP/Health tile states, time-trial prefill gate, Home Screen quick actions, bigger icon, fix: Use these results no longer releases the matched activity"},
   {store:"2.0.1",build:"2.0.1 (53)",released:"2026-12-28",status:"old",what:"GET FIT 2.0.1 — works with Apple Watch: Send to Watch (intervals, pace/HR alerts, pacer time trials, Send this week), Apple Health as a workout source (background delivery, laps, dedupe against Strava), Sign in with Apple linking (probe-first, link an Apple ID to an existing username), mobile number + SMS consent field, one sync at a time, Watch workouts follow moved/deleted sessions, benchmark Log new + Edit"},
   {store:"2.0",build:"2.0 (48)",released:"2026-12-20",status:"old",what:"GET FIT 2.0 — speed release plus everything from 1.6.3: Strava offers (Add / Attach / Dismiss with 3-second Undo), From Strava review sheet, Front Squat in the tour; fetch-once sync (14 s → 4 s launch on a 774-session account), no open-a-session sync, foreground sync only after 3 min, parallel requests, splash by first frame, unchanged sessions never rewritten, Calendar grid computed once, Gregorian date keys, token refresh signs out only on 400/401, sign-out crash fix; benchmark Log new + Edit"},
   {store:"1.6.3",build:"1.6.3 (43)",released:"",status:"rej",what:"Pulled from the review queue Dec 20 before Apple opened it; everything in it shipped as 2.0 (48)"},
