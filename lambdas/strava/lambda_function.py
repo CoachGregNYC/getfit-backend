@@ -14,6 +14,7 @@ SPORT = {"Run": "run", "VirtualRun": "run", "TrailRun": "run",
          "Elliptical": "conditioning", "HighIntensityIntervalTraining": "conditioning", "Crossfit": "conditioning",
          "StairStepper": "conditioning"}
 
+# ---------- v5.11 (2026-12-30): Health-vs-Health overlap dedupe (WHOOP double-writes, Watch + WHOOP on one session) ----------
 # ---------- v5.10 (2026-12-28): GET /health/connection (restore after sign-in) ----------
 # ---------- v5.9 (2026-12-28): results[] per activity on POST /health/activities ----------
 # ---------- v5.8 (2026-12-23): overlap-based Strava/Health dedupe, both directions ----------
@@ -798,7 +799,8 @@ def lambda_handler(event, context):
             act, stype = conv
             hid = act["id"]; date = act["start_date_local"][:10]
             if hid in seen: skipped += 1; results.append(_hres(a, "skipped", date, reason="seen")); continue   # v5.9
-            if _health_duplicate(sub, date, stype, act["start_date_local"]) or _overlap_duplicate(sub, date, stype, act["start_date_local"], act["moving_time"], "strava"):   # v5.8
+            if _health_duplicate(sub, date, stype, act["start_date_local"]) or _overlap_duplicate(sub, date, stype, act["start_date_local"], act["moving_time"], "strava") \
+                    or _overlap_duplicate(sub, date, stype, act["start_date_local"], act["moving_time"], "health"):   # v5.8 + v5.11 (health vs health)
                 dup += 1; _mark_seen(rec, hid); results.append(_hres(a, "duplicate", date)); print(f"health duplicate of a Strava activity: {hid} {date} sub {sub}"); continue   # v5.9
             _match_activity([rec], None, act, source="health")
             _s = _health_session_for(sub, hid, date)   # v5.9
