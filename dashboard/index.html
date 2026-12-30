@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.6.1</div>
+    <div>v5.6.2</div>
   </div>
 </aside>
 <div class="main">
@@ -767,7 +767,7 @@ async function loadInbox(show){
   if(document.getElementById("view-ath").style.display==="block") renderTiles();
   inboxList.innerHTML=INBOX.map(c=>`<div class="ibx" onclick='openThread("${c.athleteSub}","${esc(c.sessionSK)}")'>
      <div class="who">${esc(c.authorName)}</div>
-     <div class="what"><div>${esc(c.text)}</div><div class="muted" style="font-size:12px">${esc(c.sessionTitle)} · ${esc(c.scheduledDate)} <span class="badge" style="background:${planColor(c.planTitle||"")}">${esc(c.planTitle||"")}</span></div></div>
+     <div class="what"><div>${_chatPreview(c.text)}</div><div class="muted" style="font-size:12px">${esc(c.sessionTitle)} · ${esc(c.scheduledDate)} <span class="badge" style="background:${planColor(c.planTitle||"")}">${esc(c.planTitle||"")}</span></div></div>
      <div class="when">${_rel(c.createdAt)}</div></div>`).join("");
 }
 function showInbox(){ show("inbox"); loadInbox(); loadMessages(); window.scrollTo({top:0}); }
@@ -780,7 +780,7 @@ async function openThread(sub,sk){
   threadTitle.textContent=`${nm} — ${se.coachTitle||se.title||"Session"}`;
   threadSub.innerHTML=`${esc(se.scheduledDate||"")} · <span class="badge" style="background:${planColor(se.planTitle||"")}">${esc(se.planTitle||"")}</span>${se.logStatus?` · ${esc(se.logStatus)}`:""}`;
   threadSession.innerHTML=(se.logResultText?`<pre style="margin:0 0 6px">${esc(se.logResultText)}</pre>`:"")+(se.rawText?`<div style="white-space:pre-wrap">${esc(se.rawText.slice(0,600))}</div>`:"");
-  threadMsgs.innerHTML=(d.comments||[]).map(c=>`<div class="bub ${c.author==="coach"?"coach":"ath"}"><div class="by">${esc(c.authorName)} · ${_rel(c.createdAt)}</div>${esc(c.text)}</div>`).join("")||'<span class="muted">No messages yet.</span>';
+  threadMsgs.innerHTML=(d.comments||[]).map(c=>`<div class="bub ${c.author==="coach"?"coach":"ath"}"><div class="by">${esc(c.authorName)} · ${_rel(c.createdAt)}</div>${_chatBody(c.text)}</div>`).join("")||'<span class="muted">No messages yet.</span>';
   replyText.value=""; replyText.focus();
   loadInbox(); loadMessages();   // opening the thread cleared it server-side
   threadCard.scrollIntoView({behavior:"smooth",block:"start"});
@@ -800,6 +800,15 @@ setInterval(()=>{ if(document.visibilityState==="visible"){ loadInbox(); if(docu
 /* ---- v5.6.0 Messages: coach chat threads (one per coached athlete) ---- */
 
 /* ---- v5.6.1 chat toggle on the athlete page (athleteApi v65.8.1) ---- */
+
+/* ---- v5.6.2 chat photos: "[photo:<key>]" on the last line of a message ---- */
+function _chatSplit(t){ const m=/^([\s\S]*?)\n?\[photo:([^\]\s]+)\]\s*$/.exec(t||""); return m?{text:m[1],key:m[2]}:{text:t||"",key:null}; }
+function _chatPreview(t){ const s=_chatSplit(t); return s.key?(s.text.trim()?esc(s.text.trim())+" \u00b7 Photo":"Photo"):esc(s.text); }
+function _chatBody(t){
+  const s=_chatSplit(t); if(!s.key) return esc(s.text);
+  const id="th"+(++THSEQ); setTimeout(()=>fillThumb(id,s.key),0);
+  return (s.text.trim()?esc(s.text)+"<br>":"")+`<img class="thumb pending" id="${id}" alt="photo" title="Open full size" style="margin-top:6px;max-width:220px;max-height:220px;width:auto;height:auto;border-radius:8px" onclick='openPhoto("${s.key}")'>`;
+}
 let CHATLIST=null;
 function chatRow(sub){
   if(!CHATLIST){loadMessages();return '<span class="muted">loading…</span>';}
@@ -820,7 +829,7 @@ async function loadMessages(){
   if(document.body.classList.contains("athlete-mode")&&typeof renderMiniProfile==="function")renderMiniProfile();
   el.innerHTML=L.map(a=>`<div class="ibx" onclick='openThread("${a.athleteSub}","CHAT")'>
      <div class="who">${esc(a.name)}${a.unread?` <span class="badge" style="background:#E8365D;color:#fff">${a.unread}</span>`:""}${a.chatEnabled?"":' <span class="stx old">off</span>'}</div>
-     <div class="what"><div>${a.lastText?esc((a.lastFrom==="coach"?"You: ":"")+a.lastText):'<span class="muted">No messages yet — say hello.</span>'}</div>
+     <div class="what"><div>${a.lastText?(a.lastFrom==="coach"?"You: ":"")+_chatPreview(a.lastText):'<span class="muted">No messages yet — say hello.</span>'}</div>
        <div class="muted" style="font-size:12px">${a.count||0} message${a.count===1?"":"s"}${a.athleteUnread?` · ${a.athleteUnread} unread on their phone`:""}</div></div>
      <div class="when">${_rel(a.lastAt)}</div></div>`).join("");
 }
