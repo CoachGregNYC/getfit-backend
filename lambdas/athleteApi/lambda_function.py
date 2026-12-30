@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.8.1 = PROFILE.chatEnabled toggle gates the athlete chat (POST /coach/athletes/chat-enabled; auto-on when the coach messages first); CHAT heads indexed under CHAT#<coach>; GET /coach/chat lists every thread.
+"""GET FIT API v65.8.2 = chat push to the athlete carries aps.badge = unread chat count (_push_data takes an optional badge).
+GET FIT API v65.8.1 = PROFILE.chatEnabled toggle gates the athlete chat (POST /coach/athletes/chat-enabled; auto-on when the coach messages first); CHAT heads indexed under CHAT#<coach>; GET /coach/chat lists every thread.
 GET FIT API v65.8 = coach chat: one comment thread per coached athlete (head row USER#<sub>/CHAT, messages CMT#CHAT#...); GET /me/chat/status, GET/POST /me/chat (403 unless coached), GET /coach/chat; /me/comments and /coach/comments accept sessionSK "CHAT"; athlete chat messages also email the coach.
 GET FIT API v65.5 = optional mobile number + SMS consent on the profile (POST /me/profile mobileNumber, smsConsent, smsConsentSource, smsConsentVersion; GET /me/profile returns mobileNumber, smsConsent, mobileVerified). Each grant or revoke writes a SMSCONSENT# record with time and IP. The number is never returned to the coach.
 GET FIT API v65.6 = coach roster carries Apple Health link state; coach feed carries stravaActivityId + activity source for links.
@@ -924,13 +925,14 @@ def _notify(user_sub, title, body):
 COACH_DISPLAY = os.environ.get("COACH_DISPLAY_NAME", "Coach Greg")
 DEFAULT_COACH_SUB = os.environ.get("DEFAULT_COACH_SUB", "")   # v59.1: inbox for athletes with no COACH# link
 
-def _push_data(user_sub, title, body, data):
+def _push_data(user_sub, title, body, data, badge=None):
     """Like _notify but with custom keys (kind, sessionSK, ...) so a tap can open the session."""
     try:
         prof = TABLE.get_item(Key={"PK": f"USER#{user_sub}", "SK": "PROFILE"}).get("Item") or {}
         ep = prof.get("endpointArn")
         if not ep or prof.get("notificationsEnabled") is False: return False
         aps = {"aps": {"alert": {"title": title, "body": body}, "sound": "default"}}; aps.update(data or {})
+        if badge is not None: aps["aps"]["badge"] = int(badge)   # v65.8.2
         SNS.publish(TargetArn=ep, MessageStructure="json",
             Message=json.dumps({"APNS": json.dumps(aps), "APNS_SANDBOX": json.dumps(aps), "default": body}))
         return True
@@ -1047,7 +1049,8 @@ def _comment_add(athlete_sub, session_sk, author, author_sub, text, session=None
             if not prof.get("chatEnabled"):   # v65.8.1: the coach writing first turns the chat on
                 try: _chat_set_enabled(athlete_sub, True)
                 except Exception as e: print(f"[v65.8.1] auto-enable failed: {e}")
-            _push_data(athlete_sub, COACH_DISPLAY, text[:120], data)
+            _badge = int((_chat_head(athlete_sub) or {}).get("athleteUnread") or 1)   # v65.8.2: icon badge = unread chat
+            _push_data(athlete_sub, COACH_DISPLAY, text[:120], data, badge=_badge)
         return row
     label = f"{row['sessionTitle']} · {row['scheduledDate']}"
     data = {"kind": "comment", "sessionSK": session_sk, "athleteSub": athlete_sub}
