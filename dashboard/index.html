@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.6.0</div>
+    <div>v5.6.1</div>
   </div>
 </aside>
 <div class="main">
@@ -275,7 +275,7 @@ body.feed-mode .abar{display:flex}
   <div id="view-inbox" style="display:none">
     <div class="card">
       <div class="toolbar">
-        <div><h3>Messages</h3><div class="muted" style="font-size:13px">One thread per coached athlete. Self-serve athletes reach you through plan requests and email.</div></div>
+        <div><h3>Messages</h3><div class="muted" style="font-size:13px">Athletes you allowed to chat, plus anyone you have messaged. Everyone else reaches you through plan requests and email.</div></div>
         <button class="ghost" onclick="loadMessages()">↻ Refresh</button>
       </div>
       <div id="msgsList"></div>
@@ -798,12 +798,28 @@ replyText&&replyText.addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&e
 setInterval(()=>{ if(document.visibilityState==="visible"){ loadInbox(); if(document.getElementById("view-inbox")&&document.getElementById("view-inbox").style.display==="block") loadMessages(); } }, 60000);
 
 /* ---- v5.6.0 Messages: coach chat threads (one per coached athlete) ---- */
+
+/* ---- v5.6.1 chat toggle on the athlete page (athleteApi v65.8.1) ---- */
+let CHATLIST=null;
+function chatRow(sub){
+  if(!CHATLIST){loadMessages();return '<span class="muted">loading…</span>';}
+  const r=CHATLIST.find(x=>x.athleteSub===sub); const on=!!(r&&r.chatEnabled);
+  return `${on?'<span class="stx live">on</span> <span class="muted">can message you from the app</span>':'<span class="stx old">off</span> <span class="muted">athlete cannot start a chat</span>'}`+
+    ` <button class="ghost" style="padding:2px 8px;margin-left:10px" onclick='setChat("${sub}",${on?"false":"true"})'>${on?"Turn off":"Allow chat"}</button>`+
+    ` <button class="ghost" style="padding:2px 8px" onclick='openThread("${sub}","CHAT")'>Message</button>`;
+}
+async function setChat(sub,on){
+  const d=await api("/coach/athletes/chat-enabled",{method:"POST",body:JSON.stringify({athleteSub:sub,enabled:on})});
+  if(d.error){alert(d.error);return}
+  await loadMessages();
+}
 async function loadMessages(){
   const el=document.getElementById("msgsList"), mm=document.getElementById("msgsMsg"); if(!el) return;
   const d=await api("/coach/chat"); if(d.error){mm.textContent=d.error;return}
-  const L=d.athletes||[]; mm.textContent=L.length?"":"No coached athletes yet.";
+  const L=d.athletes||[]; CHATLIST=L; mm.textContent=L.length?"":"No chats yet — open an athlete and press Message, or Allow chat.";
+  if(document.body.classList.contains("athlete-mode")&&typeof renderMiniProfile==="function")renderMiniProfile();
   el.innerHTML=L.map(a=>`<div class="ibx" onclick='openThread("${a.athleteSub}","CHAT")'>
-     <div class="who">${esc(a.name)}${a.unread?` <span class="badge" style="background:#E8365D;color:#fff">${a.unread}</span>`:""}</div>
+     <div class="who">${esc(a.name)}${a.unread?` <span class="badge" style="background:#E8365D;color:#fff">${a.unread}</span>`:""}${a.chatEnabled?"":' <span class="stx old">off</span>'}</div>
      <div class="what"><div>${a.lastText?esc((a.lastFrom==="coach"?"You: ":"")+a.lastText):'<span class="muted">No messages yet — say hello.</span>'}</div>
        <div class="muted" style="font-size:12px">${a.count||0} message${a.count===1?"":"s"}${a.athleteUnread?` · ${a.athleteUnread} unread on their phone`:""}</div></div>
      <div class="when">${_rel(a.lastAt)}</div></div>`).join("");
@@ -1047,6 +1063,7 @@ function renderMiniProfile(){
     ["App",appRow(v)],
     ["Groups",groupsEditor(v)],
     ["Billing",billingRow(v)],   // v5.5 (athleteApi v65)
+    ["Chat",chatRow(v)],   // v5.5 (athleteApi v65)
     ["Invite code",invHtml]];
   profCard.innerHTML=rows.map(r=>`<b>${r[0]}</b><span>${r[1]}</span>`).join("");
   profCard.className="prof";
