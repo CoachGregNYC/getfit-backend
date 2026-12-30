@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.5.8</div>
+    <div>v5.6.0</div>
   </div>
 </aside>
 <div class="main">
@@ -275,7 +275,15 @@ body.feed-mode .abar{display:flex}
   <div id="view-inbox" style="display:none">
     <div class="card">
       <div class="toolbar">
-        <div><h3>Inbox</h3><div class="muted" style="font-size:13px">Athlete comments you haven't opened yet. Opening a thread clears it.</div></div>
+        <div><h3>Messages</h3><div class="muted" style="font-size:13px">One thread per coached athlete. Self-serve athletes reach you through plan requests and email.</div></div>
+        <button class="ghost" onclick="loadMessages()">↻ Refresh</button>
+      </div>
+      <div id="msgsList"></div>
+      <div id="msgsMsg" class="muted"></div>
+    </div>
+    <div class="card">
+      <div class="toolbar">
+        <div><h3>Inbox</h3><div class="muted" style="font-size:13px">Athlete comments and messages you haven't opened yet. Opening a thread clears it.</div></div>
         <button class="ghost" onclick="loadInbox(true)">↻ Refresh</button>
       </div>
       <div id="inboxList"></div>
@@ -762,7 +770,7 @@ async function loadInbox(show){
      <div class="what"><div>${esc(c.text)}</div><div class="muted" style="font-size:12px">${esc(c.sessionTitle)} · ${esc(c.scheduledDate)} <span class="badge" style="background:${planColor(c.planTitle||"")}">${esc(c.planTitle||"")}</span></div></div>
      <div class="when">${_rel(c.createdAt)}</div></div>`).join("");
 }
-function showInbox(){ show("inbox"); loadInbox(); window.scrollTo({top:0}); }
+function showInbox(){ show("inbox"); loadInbox(); loadMessages(); window.scrollTo({top:0}); }
 async function openThread(sub,sk){
   show("inbox"); THREAD={sub,sk};
   threadCard.style.display="block"; threadMsgs.innerHTML='<span class="muted">Loading…</span>'; replyMsg.textContent="";
@@ -774,7 +782,7 @@ async function openThread(sub,sk){
   threadSession.innerHTML=(se.logResultText?`<pre style="margin:0 0 6px">${esc(se.logResultText)}</pre>`:"")+(se.rawText?`<div style="white-space:pre-wrap">${esc(se.rawText.slice(0,600))}</div>`:"");
   threadMsgs.innerHTML=(d.comments||[]).map(c=>`<div class="bub ${c.author==="coach"?"coach":"ath"}"><div class="by">${esc(c.authorName)} · ${_rel(c.createdAt)}</div>${esc(c.text)}</div>`).join("")||'<span class="muted">No messages yet.</span>';
   replyText.value=""; replyText.focus();
-  loadInbox();   // opening the thread cleared it server-side
+  loadInbox(); loadMessages();   // opening the thread cleared it server-side
   threadCard.scrollIntoView({behavior:"smooth",block:"start"});
 }
 function closeThread(){ THREAD=null; threadCard.style.display="none"; }
@@ -784,10 +792,22 @@ async function sendReply(){
   const d=await api("/coach/comments",{method:"POST",body:JSON.stringify({athleteSub:THREAD.sub,sessionSK:THREAD.sk,text:t})});
   replyBtn.disabled=false;
   if(d.error){replyMsg.textContent="Couldn't send: "+d.error;return}
-  replyMsg.textContent="Sent — they'll get a push."; openThread(THREAD.sub,THREAD.sk);
+  replyMsg.textContent="Sent — they'll get a push."; openThread(THREAD.sub,THREAD.sk); loadMessages();
 }
 replyText&&replyText.addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&e.key==="Enter")sendReply();});
-setInterval(()=>{ if(document.visibilityState==="visible") loadInbox(); }, 60000);
+setInterval(()=>{ if(document.visibilityState==="visible"){ loadInbox(); if(document.getElementById("view-inbox")&&document.getElementById("view-inbox").style.display==="block") loadMessages(); } }, 60000);
+
+/* ---- v5.6.0 Messages: coach chat threads (one per coached athlete) ---- */
+async function loadMessages(){
+  const el=document.getElementById("msgsList"), mm=document.getElementById("msgsMsg"); if(!el) return;
+  const d=await api("/coach/chat"); if(d.error){mm.textContent=d.error;return}
+  const L=d.athletes||[]; mm.textContent=L.length?"":"No coached athletes yet.";
+  el.innerHTML=L.map(a=>`<div class="ibx" onclick='openThread("${a.athleteSub}","CHAT")'>
+     <div class="who">${esc(a.name)}${a.unread?` <span class="badge" style="background:#E8365D;color:#fff">${a.unread}</span>`:""}</div>
+     <div class="what"><div>${a.lastText?esc((a.lastFrom==="coach"?"You: ":"")+a.lastText):'<span class="muted">No messages yet — say hello.</span>'}</div>
+       <div class="muted" style="font-size:12px">${a.count||0} message${a.count===1?"":"s"}${a.athleteUnread?` · ${a.athleteUnread} unread on their phone`:""}</div></div>
+     <div class="when">${_rel(a.lastAt)}</div></div>`).join("");
+}
 
 /* ---- v5.0 Athletes home: one tile per person ---- */
 let ALLATH=[], ATHFILTERS=new Set(["active30"]);   // v5.4.2: multi-select (AND); default = active in the last 30 days

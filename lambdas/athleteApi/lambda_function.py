@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.8 = coach chat: one comment thread per coached athlete (head row USER#<sub>/CHAT, messages CMT#CHAT#...); GET /me/chat/status, GET/POST /me/chat (403 unless coached), GET /coach/chat; /me/comments and /coach/comments accept sessionSK "CHAT"; athlete chat messages also email the coach.
+"""GET FIT API v65.8.1 = PROFILE.chatEnabled toggle gates the athlete chat (POST /coach/athletes/chat-enabled; auto-on when the coach messages first); CHAT heads indexed under CHAT#<coach>; GET /coach/chat lists every thread.
+GET FIT API v65.8 = coach chat: one comment thread per coached athlete (head row USER#<sub>/CHAT, messages CMT#CHAT#...); GET /me/chat/status, GET/POST /me/chat (403 unless coached), GET /coach/chat; /me/comments and /coach/comments accept sessionSK "CHAT"; athlete chat messages also email the coach.
 GET FIT API v65.5 = optional mobile number + SMS consent on the profile (POST /me/profile mobileNumber, smsConsent, smsConsentSource, smsConsentVersion; GET /me/profile returns mobileNumber, smsConsent, mobileVerified). Each grant or revoke writes a SMSCONSENT# record with time and IP. The number is never returned to the coach.
 GET FIT API v65.6 = coach roster carries Apple Health link state; coach feed carries stravaActivityId + activity source for links.
 GET FIT API v65.3.1 = plan request accepts any non-empty note.
@@ -953,9 +954,16 @@ def _coach_of(athlete_sub):
 CHAT_SK = "CHAT"
 CHAT_TITLE = "Message Coach Greg"
 
-def _is_coached(prof):
-    """v65.8: who gets the chat. Linked to a coach (COACH# on the profile) or billing-exempt."""
-    return bool((prof.get("GSI1PK") or "").startswith("COACH#")) or bool(prof.get("billingExempt"))
+def _is_coached(prof, athlete_sub=None):
+    """v65.8.1: may this athlete see and start the chat? Only when the coach turned chatEnabled on
+    (dashboard toggle, or automatically when the coach messaged them first)."""
+    return bool(prof.get("chatEnabled"))
+
+def _chat_set_enabled(athlete_sub, enabled):
+    """v65.8.1: flip the toggle; enabling also creates the head row so the athlete shows in Messages."""
+    TABLE.update_item(Key={"PK": f"USER#{athlete_sub}", "SK": "PROFILE"}, UpdateExpression="SET chatEnabled = :e",
+                      ConditionExpression="attribute_exists(SK)", ExpressionAttributeValues={":e": bool(enabled)})
+    if enabled: _chat_head(athlete_sub, create=True)
 
 def _thread_sk_ok(ssk):
     return ssk.startswith("SCHED#") or ssk == CHAT_SK
@@ -967,6 +975,8 @@ def _chat_head(athlete_sub, create=False):
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     head = {"PK": f"USER#{athlete_sub}", "SK": CHAT_SK, "itemType": "CHATHEAD", "title": CHAT_TITLE,
             "planTitle": "Chat", "scheduledDate": "", "createdAt": now, "commentCount": 0, "athleteUnread": 0}
+    _cs, _ = _coach_of(athlete_sub)   # v65.8.1: list every thread under the coach
+    if _cs: head["GSI1PK"] = f"CHAT#{_cs}"; head["GSI1SK"] = now
     TABLE.put_item(Item=head)
     return head
 
@@ -1034,6 +1044,9 @@ def _comment_add(athlete_sub, session_sk, author, author_sub, text, session=None
             if coach_sub: _push_data(coach_sub, f"{row['authorName']} messaged you", text[:120], data)
             _notify_chat_email(athlete_sub, prof, text)
         else:
+            if not prof.get("chatEnabled"):   # v65.8.1: the coach writing first turns the chat on
+                try: _chat_set_enabled(athlete_sub, True)
+                except Exception as e: print(f"[v65.8.1] auto-enable failed: {e}")
             _push_data(athlete_sub, COACH_DISPLAY, text[:120], data)
         return row
     label = f"{row['sessionTitle']} · {row['scheduledDate']}"
@@ -2047,24 +2060,31 @@ def lambda_handler(event, context):
             TABLE.update_item(Key={"PK": f"USER#{a}", "SK": "PROFILE"}, UpdateExpression="SET photoKey = :k",
                               ConditionExpression="attribute_exists(SK)", ExpressionAttributeValues={":k": key})
             return _resp(200, {"uploadUrl": up, "key": key})
-        if rk == "GET /coach/chat":   # v65.8 — one row per coached athlete: last line + unread each way
+        if rk == "POST /coach/athletes/chat-enabled":   # v65.8.1 — {athleteSub, enabled}
             if not _is_coach(event): return _resp(403, {"error": "coaches only"})
-            r = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"COACH#{sub}"))
-            profs = [p for p in r.get("Items", []) if p.get("SK") == "PROFILE" and not p.get("archived")]
+            b = _body(event); a = b.get("athleteSub") or ""
+            if not a: return _resp(400, {"error": "athleteSub required"})
+            try: _chat_set_enabled(a, bool(b.get("enabled")))
+            except Exception as e: return _resp(404, {"error": f"athlete not found: {e}"})
+            return _resp(200, {"ok": True, "athleteSub": a, "chatEnabled": bool(b.get("enabled"))})
+        if rk == "GET /coach/chat":   # v65.8.1 — every thread head under this coach; chatEnabled per athlete
+            if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+            heads = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"CHAT#{sub}")).get("Items", [])
             ib = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"CMTINBOX#{sub}"), ScanIndexForward=False, Limit=200)
             unread = {}
             for c in ib.get("Items", []):
                 if c.get("sessionSK") == CHAT_SK:
                     a = c["PK"].replace("USER#", ""); unread[a] = unread.get(a, 0) + 1
             out = []
-            for p in profs:
-                a = p["PK"].replace("USER#", "")
-                head = _chat_head(a) or {}
+            for head in heads:
+                a = head["PK"].replace("USER#", "")
+                p = TABLE.get_item(Key={"PK": f"USER#{a}", "SK": "PROFILE"}).get("Item") or {}
+                if p.get("archived"): continue
                 out.append({"athleteSub": a, "name": p.get("name") or p.get("username") or "Athlete", "username": p.get("username", ""),
-                            "photoUrl": _photo_url(p.get("photoKey")), "lastAt": head.get("lastCommentAt"), "lastFrom": head.get("lastCommentBy"),
-                            "lastText": head.get("lastText"), "count": int(head.get("commentCount") or 0),
-                            "unread": unread.get(a, 0), "athleteUnread": int(head.get("athleteUnread") or 0)})
-            out.sort(key=lambda x: (x["unread"] > 0, x["lastAt"] or ""), reverse=True)   # unread first, then latest
+                            "chatEnabled": bool(p.get("chatEnabled")), "photoUrl": _photo_url(p.get("photoKey")),
+                            "lastAt": head.get("lastCommentAt"), "lastFrom": head.get("lastCommentBy"), "lastText": head.get("lastText"),
+                            "count": int(head.get("commentCount") or 0), "unread": unread.get(a, 0), "athleteUnread": int(head.get("athleteUnread") or 0)})
+            out.sort(key=lambda x: (x["unread"] > 0, x["lastAt"] or "", x["chatEnabled"]), reverse=True)
             return _resp(200, {"athletes": out, "unreadTotal": sum(unread.values())})
         if rk == "GET /coach/comments/inbox":   # v59 — athlete messages the coach hasn't opened, newest first
             r = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"CMTINBOX#{sub}"),
