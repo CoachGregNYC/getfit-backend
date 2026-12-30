@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.5 = optional mobile number + SMS consent on the profile (POST /me/profile mobileNumber, smsConsent, smsConsentSource, smsConsentVersion; GET /me/profile returns mobileNumber, smsConsent, mobileVerified). Each grant or revoke writes a SMSCONSENT# record with time and IP. The number is never returned to the coach.
+"""GET FIT API v65.8 = coach chat: one comment thread per coached athlete (head row USER#<sub>/CHAT, messages CMT#CHAT#...); GET /me/chat/status, GET/POST /me/chat (403 unless coached), GET /coach/chat; /me/comments and /coach/comments accept sessionSK "CHAT"; athlete chat messages also email the coach.
+GET FIT API v65.5 = optional mobile number + SMS consent on the profile (POST /me/profile mobileNumber, smsConsent, smsConsentSource, smsConsentVersion; GET /me/profile returns mobileNumber, smsConsent, mobileVerified). Each grant or revoke writes a SMSCONSENT# record with time and IP. The number is never returned to the coach.
 GET FIT API v65.6 = coach roster carries Apple Health link state; coach feed carries stravaActivityId + activity source for links.
 GET FIT API v65.3.1 = plan request accepts any non-empty note.
 GET FIT API v65.4 = every SCHED# query walks all DynamoDB pages (/me/schedule no longer truncates at 1 MB; same for end-enrollment, leave-plan, coach remove, coach stats).
@@ -947,6 +948,56 @@ def _coach_of(athlete_sub):
     coach = g.replace("COACH#", "") if g.startswith("COACH#") else None
     return (coach or DEFAULT_COACH_SUB or None), prof
 
+
+# ---------- v65.8 coach chat: one comment thread per coached athlete, head row USER#<sub>/CHAT ----------
+CHAT_SK = "CHAT"
+CHAT_TITLE = "Message Coach Greg"
+
+def _is_coached(prof):
+    """v65.8: who gets the chat. Linked to a coach (COACH# on the profile) or billing-exempt."""
+    return bool((prof.get("GSI1PK") or "").startswith("COACH#")) or bool(prof.get("billingExempt"))
+
+def _thread_sk_ok(ssk):
+    return ssk.startswith("SCHED#") or ssk == CHAT_SK
+
+def _chat_head(athlete_sub, create=False):
+    """The thread's head row. Created on first message so an empty thread costs nothing."""
+    head = TABLE.get_item(Key={"PK": f"USER#{athlete_sub}", "SK": CHAT_SK}).get("Item")
+    if head or not create: return head
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    head = {"PK": f"USER#{athlete_sub}", "SK": CHAT_SK, "itemType": "CHATHEAD", "title": CHAT_TITLE,
+            "planTitle": "Chat", "scheduledDate": "", "createdAt": now, "commentCount": 0, "athleteUnread": 0}
+    TABLE.put_item(Item=head)
+    return head
+
+def _ses_send(subject, body, reply_to=None):
+    import boto3 as _b3
+    _b3.client("ses", region_name="us-east-1").send_email(Source=PLAN_REQUEST_FROM, Destination={"ToAddresses": [PLAN_REQUEST_TO]},
+        Message={"Subject": {"Data": subject}, "Body": {"Text": {"Data": body}}},
+        ReplyToAddresses=[reply_to] if reply_to else [])
+
+def _notify_chat_email(athlete_sub, prof, text):
+    """v65.8: email the coach an athlete chat message. Failure is logged, never raised."""
+    try:
+        who = prof.get("name") or prof.get("username") or athlete_sub
+        body = (f"{who} ({prof.get('username','')}, {prof.get('email','')}) wrote in GET FIT chat:\n\n{text}\n\n"
+                f"Reply from the dashboard (Inbox) or by replying to this email.\nSub: {athlete_sub}\n")
+        _ses_send(f"GET FIT message from {who}", body, prof.get("email") or None)
+    except Exception as e:
+        print(f"WARN: [v65.8] chat email failed: {e}")
+
+def _chat_payload(athlete_sub, head, mark_read=False):
+    """What the app gets: coached flag + unread + the last line. mark_read zeroes the athlete's unread."""
+    head = head or {}
+    if mark_read and head:
+        try:
+            TABLE.update_item(Key={"PK": f"USER#{athlete_sub}", "SK": CHAT_SK}, UpdateExpression="SET athleteUnread = :z",
+                              ConditionExpression="attribute_exists(SK)", ExpressionAttributeValues={":z": 0})
+        except Exception as e: print(f"[v65.8] unread reset skipped: {e}")
+    return {"coached": True, "unread": 0 if mark_read else int(head.get("athleteUnread") or 0),
+            "lastAt": head.get("lastCommentAt"), "lastFrom": head.get("lastCommentBy"), "lastText": head.get("lastText"),
+            "count": int(head.get("commentCount") or 0)}
+
 def _session_uuid(session_sk):
     parts = session_sk.split("#"); return parts[-1] if len(parts) >= 3 else session_sk
 
@@ -955,7 +1006,7 @@ def _comment_add(athlete_sub, session_sk, author, author_sub, text, session=None
     text = (text or "").strip()[:2000]
     if not text: return None
     if session is None:
-        session = TABLE.get_item(Key={"PK": f"USER#{athlete_sub}", "SK": session_sk}).get("Item")
+        session = _chat_head(athlete_sub, create=True) if session_sk == CHAT_SK else TABLE.get_item(Key={"PK": f"USER#{athlete_sub}", "SK": session_sk}).get("Item")   # v65.8
     if not session: return None
     coach_sub, prof = _coach_of(athlete_sub)
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -973,8 +1024,18 @@ def _comment_add(athlete_sub, session_sk, author, author_sub, text, session=None
     vals = {":z": 0, ":one": 1, ":t": now, ":a": author}
     if author == "coach":
         upd += ", athleteUnread = if_not_exists(athleteUnread, :z) + :one"
+    if session_sk == CHAT_SK:   # v65.8
+        upd += ", lastText = :lt"; vals[":lt"] = text[:140]
     TABLE.update_item(Key={"PK": f"USER#{athlete_sub}", "SK": session_sk}, UpdateExpression=upd, ExpressionAttributeValues=vals)
     # notify the other side
+    if session_sk == CHAT_SK:   # v65.8 chat: no session label, kind=chat, email the coach
+        data = {"kind": "chat", "sessionSK": CHAT_SK, "athleteSub": athlete_sub}
+        if author == "athlete":
+            if coach_sub: _push_data(coach_sub, f"{row['authorName']} messaged you", text[:120], data)
+            _notify_chat_email(athlete_sub, prof, text)
+        else:
+            _push_data(athlete_sub, COACH_DISPLAY, text[:120], data)
+        return row
     label = f"{row['sessionTitle']} · {row['scheduledDate']}"
     data = {"kind": "comment", "sessionSK": session_sk, "athleteSub": athlete_sub}
     if author == "athlete" and coach_sub:
@@ -1843,10 +1904,33 @@ def lambda_handler(event, context):
                     s.pop("rawText", None); s.pop("prescriptions", None)
                     s["locked"] = True
             return _resp(200, {"sessions": items, "count": count})
+        if rk == "GET /me/chat/status":   # v65.8 — Profile card + Today pill; never marks read
+            prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
+            if not _is_coached(prof): return _resp(403, {"error": "chat is for coached athletes", "coached": False})
+            return _resp(200, _chat_payload(sub, _chat_head(sub)))
+        if rk == "GET /me/chat":   # v65.8 — the thread; opening it marks coach messages read
+            prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
+            if not _is_coached(prof): return _resp(403, {"error": "chat is for coached athletes", "coached": False})
+            thread, raw = _comment_thread(sub, CHAT_SK)
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            for i, c in enumerate(raw):
+                if c.get("author") == "coach" and not c.get("readByAthleteAt"):
+                    TABLE.update_item(Key={"PK": c["PK"], "SK": c["SK"]}, UpdateExpression="SET readByAthleteAt = :t",
+                                      ExpressionAttributeValues={":t": now})
+                    thread[i]["readByAthleteAt"] = now   # the reply reflects the stamp just written
+            st = _chat_payload(sub, _chat_head(sub), mark_read=True)
+            return _resp(200, {"sessionSK": CHAT_SK, "comments": thread, **st})
+        if rk == "POST /me/chat":   # v65.8
+            prof = TABLE.get_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}).get("Item") or {}
+            if not _is_coached(prof): return _resp(403, {"error": "chat is for coached athletes", "coached": False})
+            b = _body(event)
+            row = _comment_add(sub, CHAT_SK, "athlete", sub, b.get("text"))
+            if not row: return _resp(400, {"error": "empty message"})
+            return _resp(200, {"ok": True, "comment": {k: row.get(k) for k in ("SK", "author", "authorName", "text", "createdAt")}})
         if rk == "GET /me/comments":   # v59
             q = event.get("queryStringParameters") or {}
             ssk = q.get("sessionSK") or ""
-            if not ssk.startswith("SCHED#"): return _resp(400, {"error": "sessionSK required"})
+            if not _thread_sk_ok(ssk): return _resp(400, {"error": "sessionSK required"})   # v65.8
             thread, raw = _comment_thread(sub, ssk)
             now = datetime.datetime.now(datetime.timezone.utc).isoformat()
             for c in raw:   # mark coach messages read by the athlete
@@ -1859,7 +1943,7 @@ def lambda_handler(event, context):
         if rk == "POST /me/comments":   # v59
             b = _body(event)
             ssk = b.get("sessionSK") or ""
-            if not ssk.startswith("SCHED#"): return _resp(400, {"error": "sessionSK required"})
+            if not _thread_sk_ok(ssk): return _resp(400, {"error": "sessionSK required"})   # v65.8
             row = _comment_add(sub, ssk, "athlete", sub, b.get("text"))
             if not row: return _resp(404, {"error": "session not found or empty text"})
             return _resp(200, {"ok": True, "comment": {k: row.get(k) for k in ("SK", "author", "authorName", "text", "createdAt")}})
@@ -1963,6 +2047,25 @@ def lambda_handler(event, context):
             TABLE.update_item(Key={"PK": f"USER#{a}", "SK": "PROFILE"}, UpdateExpression="SET photoKey = :k",
                               ConditionExpression="attribute_exists(SK)", ExpressionAttributeValues={":k": key})
             return _resp(200, {"uploadUrl": up, "key": key})
+        if rk == "GET /coach/chat":   # v65.8 — one row per coached athlete: last line + unread each way
+            if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+            r = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"COACH#{sub}"))
+            profs = [p for p in r.get("Items", []) if p.get("SK") == "PROFILE" and not p.get("archived")]
+            ib = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"CMTINBOX#{sub}"), ScanIndexForward=False, Limit=200)
+            unread = {}
+            for c in ib.get("Items", []):
+                if c.get("sessionSK") == CHAT_SK:
+                    a = c["PK"].replace("USER#", ""); unread[a] = unread.get(a, 0) + 1
+            out = []
+            for p in profs:
+                a = p["PK"].replace("USER#", "")
+                head = _chat_head(a) or {}
+                out.append({"athleteSub": a, "name": p.get("name") or p.get("username") or "Athlete", "username": p.get("username", ""),
+                            "photoUrl": _photo_url(p.get("photoKey")), "lastAt": head.get("lastCommentAt"), "lastFrom": head.get("lastCommentBy"),
+                            "lastText": head.get("lastText"), "count": int(head.get("commentCount") or 0),
+                            "unread": unread.get(a, 0), "athleteUnread": int(head.get("athleteUnread") or 0)})
+            out.sort(key=lambda x: (x["unread"] > 0, x["lastAt"] or ""), reverse=True)   # unread first, then latest
+            return _resp(200, {"athletes": out, "unreadTotal": sum(unread.values())})
         if rk == "GET /coach/comments/inbox":   # v59 — athlete messages the coach hasn't opened, newest first
             r = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq(f"CMTINBOX#{sub}"),
                             ScanIndexForward=False, Limit=100)
@@ -1976,7 +2079,7 @@ def lambda_handler(event, context):
         if rk == "GET /coach/comments":   # v59 — full thread; opening it clears those messages from the inbox
             q = event.get("queryStringParameters") or {}
             a, ssk = q.get("athleteSub") or "", q.get("sessionSK") or ""
-            if not a or not ssk.startswith("SCHED#"): return _resp(400, {"error": "athleteSub and sessionSK required"})
+            if not a or not _thread_sk_ok(ssk): return _resp(400, {"error": "athleteSub and sessionSK required"})   # v65.8
             thread, raw = _comment_thread(a, ssk)
             now = datetime.datetime.now(datetime.timezone.utc).isoformat()
             for c in raw:
@@ -1990,7 +2093,7 @@ def lambda_handler(event, context):
         if rk == "POST /coach/comments":   # v59
             b = _body(event)
             a, ssk = b.get("athleteSub") or "", b.get("sessionSK") or ""
-            if not a or not ssk.startswith("SCHED#"): return _resp(400, {"error": "athleteSub and sessionSK required"})
+            if not a or not _thread_sk_ok(ssk): return _resp(400, {"error": "athleteSub and sessionSK required"})   # v65.8
             row = _comment_add(a, ssk, "coach", sub, b.get("text"))
             if not row: return _resp(404, {"error": "session not found or empty text"})
             return _resp(200, {"ok": True, "comment": {k: row.get(k) for k in ("SK", "author", "authorName", "text", "createdAt")}})
