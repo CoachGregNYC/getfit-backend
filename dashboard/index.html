@@ -257,7 +257,7 @@ body.feed-mode .abar{display:flex}
   <div class="sidefoot">
     <div class="who" id="who"></div>
     <button onclick="signOutDash()">Sign out</button>
-    <div>v5.6.3</div>
+    <div>v5.6.4</div>
   </div>
 </aside>
 <div class="main">
@@ -802,6 +802,22 @@ setInterval(()=>{ if(document.visibilityState==="visible"){ loadInbox(); if(docu
 /* ---- v5.6.1 chat toggle on the athlete page (athleteApi v65.8.1) ---- */
 
 /* ---- v5.6.2 chat photos: "[photo:<key>]" on the last line of a message ---- */
+
+/* ---- v5.6.4 installs: the 2.1.1 beacon (athleteApi v66 GET /coach/installs) ---- */
+let INSTALLS=null;
+async function loadInstalls(days){
+  days=days||30; const d=await api(`/coach/installs?days=${days}`); if(d.error) return;
+  INSTALLS=d; const rows=d.rows||[];
+  let el=document.getElementById("installsCard");
+  if(!el){ el=document.createElement("div"); el.id="installsCard"; el.className="card"; el.style.marginTop="12px"; admStats.parentNode.insertBefore(el, admStats.nextSibling); }
+  const un7=rows.filter(r=>!r.linkedSub&&Date.now()-Date.parse(r.firstSeen||0)<7*864e5).length;
+  el.innerHTML=`<div class="toolbar"><div><h3>Installs</h3><div class="muted" style="font-size:13px">From the 2.1.1 install beacon. "No account" = opened the app, never signed in. The gap between installs and new accounts is what 2.1.1 exists to close.</div></div>
+      <div><button class="ghost" onclick="loadInstalls(7)">7d</button> <button class="ghost" onclick="loadInstalls(30)">30d</button> <button class="ghost" onclick="loadInstalls(90)">90d</button></div></div>
+    <div style="margin:8px 0"><span class="stat"><b>${un7}</b>no account · 7d</span><span class="stat"><b>${d.unlinked}</b>no account · ${d.days}d</span><span class="stat"><b>${d.linked}</b>linked · ${d.days}d</span><span class="stat"><b>${d.total}</b>installs · ${d.days}d</span></div>
+    <table><thead><tr><th>First seen (UTC)</th><th>App</th><th>Device</th><th>iOS</th><th>Account</th></tr></thead><tbody>${
+      rows.slice(0,150).map(r=>`<tr><td>${esc((r.firstSeen||"").slice(0,16).replace("T"," "))}</td><td>${esc(r.appVersion||"")}${r.build?` (${esc(r.build)})`:""}</td><td class="muted">${esc(r.deviceModel||"")}</td><td class="muted">${esc(r.iosVersion||"")}</td><td>${r.linkedSub?_who(r.linkedSub):'<span class="muted">none</span>'}</td></tr>`).join("")
+      ||'<tr><td colspan="5" class="muted">No installs reported yet — the beacon ships in 2.1.1.</td></tr>'}</tbody></table>`;
+}
 function _chatSplit(t){ const m=/^([\s\S]*?)\n?\[photo:([^\]\s]+)\]\s*$/.exec(t||""); return m?{text:m[1],key:m[2]}:{text:t||"",key:null}; }
 function _chatPreview(t){ const s=_chatSplit(t); return s.key?(s.text.trim()?esc(s.text.trim())+" \u00b7 Photo":"Photo"):esc(s.text); }
 function _chatBody(t){
@@ -1813,6 +1829,7 @@ function renderAdmin(){
   const act30=humans.filter(x=>x.lastSeenAt&&Date.now()-Date.parse(x.lastSeenAt)<30*864e5).length;
   const selfN=a.filter(x=>x.selfSignup).length;
   const wk=a.filter(x=>x.createdAt&&Date.now()-Date.parse(x.createdAt)<7*864e5).length;
+  loadInstalls(30);   // v5.6.4
   admStats.innerHTML=`<span class="stat"><b>${a.length}</b>members</span><span class="stat"><b>${wk}</b>joined this week</span>`+
     `<span class="stat"><b>${selfN}</b>self-signups</span><span class="stat"><b>${act7}</b>active 7d</span><span class="stat"><b>${act30}</b>active 30d</span>`+
     `<span class="stat muted">coach account excluded from active counts</span>`;
