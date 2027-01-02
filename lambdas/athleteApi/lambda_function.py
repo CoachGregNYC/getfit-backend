@@ -1,6 +1,7 @@
 import numbers
 import datetime
-"""GET FIT API v65.8.2 = chat push to the athlete carries aps.badge = unread chat count (_push_data takes an optional badge).
+"""GET FIT API v66 = install beacon: PUBLIC POST /install writes INSTALL#<uuid>/META (idempotent, GSI1 INSTALL); POST /me/profile accepts installId (PROFILE.installId + INSTALL.linkedSub); GET /coach/installs?days=N.
+GET FIT API v65.8.2 = chat push to the athlete carries aps.badge = unread chat count (_push_data takes an optional badge).
 GET FIT API v65.8.1 = PROFILE.chatEnabled toggle gates the athlete chat (POST /coach/athletes/chat-enabled; auto-on when the coach messages first); CHAT heads indexed under CHAT#<coach>; GET /coach/chat lists every thread.
 GET FIT API v65.8 = coach chat: one comment thread per coached athlete (head row USER#<sub>/CHAT, messages CMT#CHAT#...); GET /me/chat/status, GET/POST /me/chat (403 unless coached), GET /coach/chat; /me/comments and /coach/comments accept sessionSK "CHAT"; athlete chat messages also email the coach.
 GET FIT API v65.5 = optional mobile number + SMS consent on the profile (POST /me/profile mobileNumber, smsConsent, smsConsentSource, smsConsentVersion; GET /me/profile returns mobileNumber, smsConsent, mobileVerified). Each grant or revoke writes a SMSCONSENT# record with time and IP. The number is never returned to the coach.
@@ -1010,6 +1011,46 @@ def _chat_payload(athlete_sub, head, mark_read=False):
             "lastAt": head.get("lastCommentAt"), "lastFrom": head.get("lastCommentBy"), "lastText": head.get("lastText"),
             "count": int(head.get("commentCount") or 0)}
 
+
+# ---------- v66 install beacon: count installs that never create an account ----------
+INSTALL_FIELDS = ("installId", "appVersion", "build", "iosVersion", "deviceModel", "locale", "ts")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def _install_put(b):
+    """Validate + write one INSTALL row. Returns (status, body)."""
+    unknown = [k for k in b if k not in INSTALL_FIELDS]
+    if unknown: return 400, {"error": f"unknown field: {unknown[0]}"}
+    iid = str(b.get("installId") or "").strip()
+    if not _UUID_RE.match(iid): return 400, {"error": "installId must be a UUID"}
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    row = {"PK": f"INSTALL#{iid.lower()}", "SK": "META", "itemType": "INSTALL", "installId": iid.lower(), "firstSeen": now,
+           "GSI1PK": "INSTALL", "GSI1SK": now}
+    for k in INSTALL_FIELDS[1:]:
+        if k in b: row[k] = str(b[k])[:40]
+    try:
+        TABLE.put_item(Item=row, ConditionExpression="attribute_not_exists(PK)")
+    except Exception as e:
+        if "ConditionalCheckFailed" in (type(e).__name__ + str(e)): return 200, {"ok": True, "dup": True}
+        raise
+    return 200, {"ok": True}
+
+def _install_link(sub, install_id):
+    """v66: join install -> account. Never raises."""
+    iid = str(install_id or "").strip().lower()
+    if not _UUID_RE.match(iid): return False
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        TABLE.update_item(Key={"PK": f"INSTALL#{iid}", "SK": "META"}, UpdateExpression="SET linkedSub = :s, linkedAt = :t",
+                          ConditionExpression="attribute_exists(PK)", ExpressionAttributeValues={":s": sub, ":t": now})
+    except Exception as e:
+        print(f"[v66] install link skipped ({iid[:8]}…): {type(e).__name__}"); return False
+    try:
+        TABLE.update_item(Key={"PK": f"USER#{sub}", "SK": "PROFILE"}, UpdateExpression="SET installId = :i",
+                          ConditionExpression="attribute_exists(SK)", ExpressionAttributeValues={":i": iid})
+    except Exception as e:
+        print(f"[v66] profile installId skipped: {type(e).__name__}"); return False
+    return True
+
 def _session_uuid(session_sk):
     parts = session_sk.split("#"); return parts[-1] if len(parts) >= 3 else session_sk
 
@@ -1443,6 +1484,13 @@ def lambda_handler(event, context):
                     print(f"apple notification {ntype}: no user for otx {otx} (product {txn.productId})")
             TABLE.put_item(Item=log)
             return _resp(200, {"ok": True})
+        if rk == "POST /install":   # v66 PUBLIC: install beacon, first launch before any sign-in
+            if len(event.get("body") or "") > 1024: return _resp(413, {"error": "too large"})
+            try: _ib = _body(event)
+            except Exception: return _resp(400, {"error": "bad json"})
+            if not isinstance(_ib, dict): return _resp(400, {"error": "object required"})
+            _code, _out = _install_put(_ib)
+            return _resp(_code, _out)
         if rk == "POST /devices":
             b = _body(event)
             _arn = PLATFORM_ARN_PROD if b.get("apnsEnv") == "production" else PLATFORM_ARN
@@ -1768,7 +1816,8 @@ def lambda_handler(event, context):
                 if _bd and not _parse_birth(_bd): return _resp(400, {"error": "birthDate must be YYYY-MM-DD"})
                 allowed["birthDate"] = _bd[:10]
             _sms = ("smsConsent" in b) or ("mobileNumber" in b)   # v65.5
-            if not allowed and not _sms: return _resp(400, {"error": "nothing to update"})
+            _inst = "installId" in b   # v66
+            if not allowed and not _sms and not _inst: return _resp(400, {"error": "nothing to update"})
             if _sms:   # validate before anything is written, so a bad number never half-saves
                 _sms_num, _sms_ok, _sms_err = _sms_consent_parse(b)
                 if _sms_err: return _resp(400, {"error": _sms_err})
@@ -1788,6 +1837,7 @@ def lambda_handler(event, context):
                 except Exception as e:
                     print(f"v44 email attr update failed: {e}")
             _pout = {"ok": True, "updated": list(allowed)}
+            if _inst and _install_link(sub, b.get("installId")): _pout["updated"].append("installId")   # v66
             if _sms:   # v65.5
                 _pout.update(_sms_consent_save(sub, event, b, _sms_num, _sms_ok))
                 _pout["updated"] += ["mobileNumber", "smsConsent"]
@@ -2063,6 +2113,16 @@ def lambda_handler(event, context):
             TABLE.update_item(Key={"PK": f"USER#{a}", "SK": "PROFILE"}, UpdateExpression="SET photoKey = :k",
                               ConditionExpression="attribute_exists(SK)", ExpressionAttributeValues={":k": key})
             return _resp(200, {"uploadUrl": up, "key": key})
+        if rk == "GET /coach/installs":   # v66 — installs with / without an account, newest first
+            if not _is_coach(event): return _resp(403, {"error": "coaches only"})
+            q = event.get("queryStringParameters") or {}
+            try: days = max(1, min(365, int(q.get("days") or 30)))
+            except ValueError: days = 30
+            since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).isoformat()
+            r = TABLE.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq("INSTALL") & Key("GSI1SK").gte(since), ScanIndexForward=False, Limit=500)
+            rows = [{k: it.get(k) for k in ("installId", "firstSeen", "appVersion", "build", "deviceModel", "iosVersion", "locale", "linkedSub", "linkedAt")} for it in r.get("Items", [])]
+            linked = sum(1 for x in rows if x.get("linkedSub"))
+            return _resp(200, {"days": days, "total": len(rows), "linked": linked, "unlinked": len(rows) - linked, "rows": rows})
         if rk == "POST /coach/athletes/chat-enabled":   # v65.8.1 — {athleteSub, enabled}
             if not _is_coach(event): return _resp(403, {"error": "coaches only"})
             b = _body(event); a = b.get("athleteSub") or ""
